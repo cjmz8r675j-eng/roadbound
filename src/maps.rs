@@ -1,0 +1,1263 @@
+//! User-initiated place search and local OpenMapTiles geometry.
+use crate::{mesh::*, world::*};
+use glam::*;
+use prost::Message;
+use serde_json::Value as Json;
+use std::{
+    fs,
+    io::Read,
+    path::PathBuf,
+    process::Command,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+#[derive(Clone, PartialEq, Message)]
+struct Tile {
+    #[prost(message, repeated, tag = "3")]
+    layers: Vec<Layer>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct Layer {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(message, repeated, tag = "2")]
+    features: Vec<Feature>,
+    #[prost(string, repeated, tag = "3")]
+    keys: Vec<String>,
+    #[prost(message, repeated, tag = "4")]
+    values: Vec<Value>,
+    #[prost(uint32, tag = "5")]
+    extent: u32,
+}
+#[derive(Clone, PartialEq, Message)]
+struct Feature {
+    #[prost(uint32, repeated, tag = "2")]
+    tags: Vec<u32>,
+    #[prost(uint32, tag = "3")]
+    kind: u32,
+    #[prost(uint32, repeated, tag = "4")]
+    geometry: Vec<u32>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct Value {
+    #[prost(string, tag = "1")]
+    s: String,
+    #[prost(float, tag = "2")]
+    f: f32,
+    #[prost(double, tag = "3")]
+    d: f64,
+    #[prost(int64, tag = "4")]
+    i: i64,
+    #[prost(uint64, tag = "5")]
+    u: u64,
+    #[prost(sint64, tag = "6")]
+    z: i64,
+}
+impl Layer {
+    fn get<'a>(&'a self, f: &Feature, k: &str) -> Option<&'a Value> {
+        f.tags.chunks_exact(2).find_map(|t| {
+            if self.keys.get(t[0] as usize)? == k {
+                self.values.get(t[1] as usize)
+            } else {
+                None
+            }
+        })
+    }
+}
+const COUNT: f64 = 16384.;
+const ERR: &str = "Map service unavailable. Retry or press Tab for offline.";
+type Res<T> = Result<T, &'static str>;
+fn get(url: &str) -> Res<Vec<u8>> {
+    get_range(url, None)
+}
+pub(crate) fn get_range(url: &str, range: Option<&str>) -> Res<Vec<u8>> {
+    let mut curl = Command::new("/usr/bin/curl");
+    curl.args([
+            "-q",
+            "--fail",
+            "--silent",
+            "--compressed",
+            "--max-filesize",
+            "8388608",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "10",
+            "--user-agent",
+            "Roadbound3D/0.3 (Mac driving game)",
+        ]);
+    if let Some(range) = range {
+        curl.args(["--range", range]);
+    }
+    let out = curl.arg(url).output().map_err(|_| ERR)?;
+    if !out.status.success() {
+        return Err(ERR);
+    }
+    Ok(out.stdout)
+}
+pub(crate) fn cache() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/Roadbound3D");
+    fs::create_dir_all(&p).ok()?;
+    Some(p)
+}
+fn lookup(q: &str) -> Res<(f64, f64)> {
+    if let Some((a, b)) = q.split_once(',')
+        && let (Ok(lat), Ok(lon)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+    {
+        return if lat.abs() <= 84. && lon.abs() <= 180. {
+            Ok((lat, lon))
+        } else {
+            Err("Choose coordinates within the Web Mercator map.")
+        };
+    }
+    if q.trim().is_empty() {
+        return Err("Type a place name first.");
+    }
+    let encoded: String = q.bytes().map(|b| format!("%{b:02X}")).collect();
+    let file = cache().map(|p| p.join(format!("geo-{encoded}.json")));
+    let result = if let Some(bytes) = file.as_ref().and_then(|p| fs::read(p).ok()) {
+        bytes
+    } else {
+        static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let mut time = LAST.lock().map_err(|_| ERR)?;
+        if let Some(t) = *time {
+            std::thread::sleep(Duration::from_millis(1100).saturating_sub(t.elapsed()));
+        }
+        *time = Some(Instant::now());
+        let bytes = get(&format!(
+            "https://nominatim.openstreetmap.org/search?q={encoded}&format=jsonv2&limit=1"
+        ))?;
+        if let Some(p) = file {
+            let _ = fs::write(p, &bytes);
+        }
+        bytes
+    };
+    let j: Json = serde_json::from_slice(&result).map_err(|_| ERR)?;
+    let key = |k: &str| {
+        j[0][k]
+            .as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .ok_or("Place not found. Add the state or country.")
+    };
+    let p = (key("lat")?, key("lon")?);
+    if p.0.abs() > 84. {
+        return Err("Try a place farther from the poles.");
+    }
+    Ok(p)
+}
+fn source() -> Res<String> {
+    let file = cache().map(|p| p.join("planet.json"));
+    let saved = file.as_ref().and_then(|p| fs::read(p).ok());
+    let fresh = file
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok()?.modified().ok()?.elapsed().ok())
+        .is_some_and(|t| t.as_secs() < 43200);
+    let buf = if fresh {
+        saved.ok_or(ERR)?
+    } else {
+        match get("https://tiles.openfreemap.org/planet") {
+            Ok(v) => {
+                if let Some(p) = file {
+                    let _ = fs::write(p, &v);
+                }
+                v
+            }
+            Err(_) => saved.ok_or(ERR)?,
+        }
+    };
+    let j: Json = serde_json::from_slice(&buf).map_err(|_| ERR)?;
+    let u = j["tiles"][0]
+        .as_str()
+        .filter(|s| s.starts_with("https://tiles.openfreemap.org/planet/"))
+        .ok_or(ERR)?;
+    Ok(u.to_owned())
+}
+fn fetch(template: &str, x: i32, y: i32) -> Res<Tile> {
+    let name = template
+        .split('/')
+        .nth(4)
+        .unwrap_or("")
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    let file = cache().map(|p| p.join(format!("{name}-14-{x}-{y}.pbf")));
+    let mut data = if let Some(v) = file.as_ref().and_then(|p| fs::read(p).ok()) {
+        v
+    } else {
+        let data = get(&template
+            .replace("{z}", "14")
+            .replace("{x}", &x.to_string())
+            .replace("{y}", &y.to_string()))?;
+        if let Some(p) = file.as_ref() {
+            let _ = fs::write(p, &data);
+        }
+        data
+    };
+    if data.starts_with(&[31, 139]) {
+        let mut out = vec![];
+        flate2::read::GzDecoder::new(&data[..])
+            .take(16 << 20)
+            .read_to_end(&mut out)
+            .map_err(|_| ERR)?;
+        data = out;
+    }
+    Tile::decode(&*data).map_err(|_| ERR)
+}
+fn lines(geom: &[u32], origin: Vec2, scale: f32) -> Vec<Vec<Vec2>> {
+    let mut paths = Vec::<Vec<Vec2>>::new();
+    let mut it = geom.iter();
+    let mut p = Vec2::ZERO;
+    let unzig = |v: u32| ((v >> 1) as i32 ^ -((v & 1) as i32)) as f32;
+    while let Some(&cmd) = it.next() {
+        match cmd & 7 {
+            1 | 2 => {
+                for _ in 0..cmd >> 3 {
+                    let (Some(&a), Some(&b)) = (it.next(), it.next()) else {
+                        return paths;
+                    };
+                    p += vec2(unzig(a), unzig(b));
+                    if cmd & 7 == 1 {
+                        paths.push(vec![]);
+                    }
+                    if let Some(last) = paths.last_mut() {
+                        last.push(origin + p * scale);
+                    }
+                }
+            }
+            7 => {}
+            _ => break,
+        }
+    }
+    paths
+}
+fn flat_fill(m: &mut Mesh, ps: &[Vec2], holes: &[usize], y: impl Fn(Vec2) -> f32, color: u32) {
+    let v: Vec<f64> = ps.iter().flat_map(|v| [v.x as f64, v.y as f64]).collect();
+    if let Ok(indices) = earcutr::earcut(&v, holes, 2) {
+        for abc in indices.chunks_exact(3) {
+            m.tri(
+                xyz(ps[abc[0]], y(ps[abc[0]])),
+                xyz(ps[abc[1]], y(ps[abc[1]])),
+                xyz(ps[abc[2]], y(ps[abc[2]])),
+                color,
+            );
+        }
+    }
+}
+/// Sutherland-Hodgman clip of a polygon ring to the elevation grid square,
+/// so regional land-use polygons can't stretch clamped edge heights across
+/// the city as giant sheets.
+fn clip_ring(ps: &[Vec2]) -> Vec<Vec2> {
+    let mut cur: Vec<Vec2> = ps.to_vec();
+    for pass in 0..4 {
+        if cur.is_empty() {
+            break;
+        }
+        let inside = |p: Vec2| match pass {
+            0 => p.x >= -950.,
+            1 => p.x <= 950.,
+            2 => p.y >= -950.,
+            _ => p.y <= 950.,
+        };
+        let inter = |a: Vec2, b: Vec2| {
+            let t = match pass {
+                0 => (-950. - a.x) / (b.x - a.x),
+                1 => (950. - a.x) / (b.x - a.x),
+                2 => (-950. - a.y) / (b.y - a.y),
+                _ => (950. - a.y) / (b.y - a.y),
+            };
+            a.lerp(b, t.clamp(0., 1.))
+        };
+        let mut out = vec![];
+        let mut prev = *cur.last().unwrap();
+        let mut pin = inside(prev);
+        for &p in &cur {
+            let inn = inside(p);
+            if inn {
+                if !pin {
+                    out.push(inter(prev, p));
+                }
+                out.push(p);
+            } else if pin {
+                out.push(inter(prev, p));
+            }
+            prev = p;
+            pin = inn;
+        }
+        cur = out;
+    }
+    cur
+}
+fn lerp_col(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |x: u32, y: u32| -> u32 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0., 255.) as u32
+    };
+    (ch(a >> 16 & 255, b >> 16 & 255) << 16)
+        | (ch(a >> 8 & 255, b >> 8 & 255) << 8)
+        | ch(a & 255, b & 255)
+}
+fn shade(c: u32, f: f32) -> u32 {
+    let s = |v: u32| -> u32 { ((v as f32 * f).round().clamp(0., 255.)) as u32 };
+    (s(c >> 16 & 255) << 16) | (s(c >> 8 & 255) << 8) | s(c & 255)
+}
+fn tile_colour(v: &Value) -> Option<u32> {
+    let s = v.s.strip_prefix('#')?;
+    if s.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+fn landuse_style(layer: &str, class: &str) -> (u32, f32) {
+    // (colour, height offset layering: landcover < landuse < park)
+    match layer {
+        "park" => (0x67984f, 0.05),
+        "landcover" => (
+            match class {
+                "forest" => 0x49693a,
+                "grass" => 0x7aa356,
+                "beach" => 0xe6d6a8,
+                "rock" => 0x8d8d85,
+                "glacier" => 0xeef2f2,
+                "farmland" => 0xb9c78d,
+                "scrub" => 0x93a06b,
+                _ => 0x8fa06a,
+            },
+            0.02,
+        ),
+        _ => (
+            match class {
+                "residential" => 0xd6cbb2,
+                "commercial" | "retail" => 0xbfb7a9,
+                "industrial" | "quarry" => 0xababa5,
+                "farmland" => 0xbcc98c,
+                "forest" => 0x4d6f3e,
+                "grass" | "meadow" => 0x7fae5e,
+                "cemetery" => 0x71835f,
+                "park" => 0x6da355,
+                "pitch" => 0x63a654,
+                "beach" => 0xe6d6a8,
+                "military" => 0x9aa48c,
+                _ => 0xb5b09c,
+            },
+            0.035,
+        ),
+    }
+}
+fn area(ps: &[Vec2]) -> f32 {
+    ps.iter()
+        .zip(ps.iter().cycle().skip(1))
+        .map(|(a, b)| a.perp_dot(*b))
+        .sum()
+}
+fn inside(point: Vec2, ps: &[Vec2]) -> bool {
+    let mut hit = false;
+    for (&a, &b) in ps.iter().zip(ps.iter().cycle().skip(1)) {
+        if (a.y > point.y) != (b.y > point.y)
+            && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
+        {
+            hit = !hit;
+        }
+    }
+    hit
+}
+fn building(w: &mut World, ps: &[Vec2], h: f32, base: f32, c: u32, rng: &mut Rng) {
+    let n = ps.len();
+    let p = ps.iter().copied().sum::<Vec2>() / n as f32;
+    let signed = area(ps);
+    let sgn = if signed >= 0. { 1. } else { -1. };
+    // Facade class: masonry (brick/stone/plaster), glazed curtain wall, or
+    // concrete ribbon-window offices. Taller buildings lean modern.
+    let r = rng.f();
+    let style: u8 = if h >= 32. {
+        if r < 0.58 {
+            1
+        } else if r < 0.86 {
+            2
+        } else {
+            0
+        }
+    } else if h >= 14. {
+        if r < 0.22 {
+            1
+        } else if r < 0.58 {
+            2
+        } else {
+            0
+        }
+    } else if r < 0.10 && h > 9. {
+        2
+    } else {
+        0
+    };
+    let kind = match style {
+        1 => FACADE,
+        2 => RIBBON,
+        _ => WALL,
+    };
+    // Tint drives the shader's facade material: real wall colour for masonry,
+    // a cooler glass tone for towers, pale concrete for ribbon offices.
+    let tint = match style {
+        1 => lerp_col(c, 0x3d5a72, 0.56),
+        2 => lerp_col(c, 0x9d9e99, 0.34),
+        _ => c,
+    };
+    let trim = match style {
+        1 => lerp_col(tint, 0x5e666d, 0.45),
+        2 => lerp_col(tint, 0xbcb8ad, 0.34),
+        _ => lerp_col(c, 0xb8b1a3, 0.42),
+    };
+    let roof_c = shade(lerp_col(c, 0x66686a, 0.62), 0.82);
+    let top = base + h;
+    let parapet = match style {
+        1 => 0.32,
+        2 => 0.42,
+        _ => 0.5,
+    };
+    let m = w.mesh(p);
+    m.model = Mat4::IDENTITY;
+    m.kind = ROOF;
+    flat_fill(m, ps, &[], |_| top, roof_c);
+
+    for i in 0..n {
+        let (a, b) = (ps[i], ps[(i + 1) % n]);
+        let len = a.distance(b);
+        if len < 0.25 {
+            continue;
+        }
+        let d = (b - a) / len;
+        // Outward horizontal normal for this footprint ring.
+        let out = vec2(d.y, -d.x) * sgn;
+        let ao = a + out * 0.07;
+        let bo = b + out * 0.07;
+        // Facade. UV is local metres along the wall and metres above base;
+        // walls run 3 m below grade so footprints sit into sloped terrain.
+        let u_off = rng.range(0., 3.);
+        m.kind = kind;
+        m.quad(
+            xyz(a, base - 3.),
+            xyz(b, base - 3.),
+            xyz(b, top),
+            xyz(a, top),
+            tint,
+        );
+        m.map_quad(u_off, u_off + len, -3., h);
+
+        // Stone plinth.
+        let plinth = shade(lerp_col(trim, 0x6b675f, 0.35), 0.86);
+        m.kind = STONE;
+        m.quad(
+            xyz(ao, base - 3.),
+            xyz(bo, base - 3.),
+            xyz(bo, base + 0.56),
+            xyz(ao, base + 0.56),
+            plinth,
+        );
+
+        // Projecting cornice just below the parapet, with a shadowed soffit.
+        let co = out * 0.2;
+        let a_c = a + co;
+        let b_c = b + co;
+        m.quad(
+            xyz(a_c, top - 0.4),
+            xyz(b_c, top - 0.4),
+            xyz(b_c, top),
+            xyz(a_c, top),
+            trim,
+        );
+        m.quad(
+            xyz(a, top - 0.4),
+            xyz(b, top - 0.4),
+            xyz(b_c, top - 0.4),
+            xyz(a_c, top - 0.4),
+            shade(trim, 0.68),
+        );
+
+        // Roof parapet: outer face, inner face and coping stone on top.
+        let ph = parapet + rng.range(-0.035, 0.035);
+        let pt = top + ph;
+        let th = 0.25;
+        let ai = a - out * th;
+        let bi = b - out * th;
+        let pcol = if style == 1 { shade(trim, 0.88) } else { trim };
+        m.quad(xyz(a, top), xyz(b, top), xyz(b, pt), xyz(a, pt), pcol);
+        m.quad(
+            xyz(bi, top),
+            xyz(ai, top),
+            xyz(ai, pt),
+            xyz(bi, pt),
+            shade(pcol, 0.8),
+        );
+        m.quad(
+            xyz(a, pt),
+            xyz(b, pt),
+            xyz(bi, pt),
+            xyz(ai, pt),
+            shade(pcol, 1.05),
+        );
+
+        // Striped fabric awning over some shopfronts.
+        if style != 1 && h > 4.5 && len > 5.5 && rng.f() < 0.62 {
+            let aw = rng.range(3.0, (len - 1.4).min(5.2));
+            let u0 = rng.range(0.5, len - aw - 0.5);
+            let u1 = u0 + aw;
+            let accent = rng.pick(&[
+                0xb63a32, 0x2f5d50, 0x2b466d, 0xc79a4a, 0x7a3e56, 0xd9d2c0, 0x39424b,
+            ]);
+            let pa = a + d * u0;
+            let pb = a + d * u1;
+            let ya = base + 3.12;
+            let yb = ya - 0.46;
+            let oa = pa + out * 1.25;
+            let ob = pb + out * 1.25;
+            m.kind = AWNING;
+            m.quad(xyz(pa, ya), xyz(pb, ya), xyz(ob, yb), xyz(oa, yb), accent);
+            m.map_quad(u0, u1, 0., 1.);
+            m.quad(
+                xyz(oa, yb),
+                xyz(ob, yb),
+                xyz(ob, yb - 0.25),
+                xyz(oa, yb - 0.25),
+                accent,
+            );
+            m.map_quad(u0, u1, 1., 2.);
+        }
+
+        // Balconies on masonry apartments, aligned with the shader's window
+        // bays (2.9 m) and upper floor slabs (4.2 m ground, 3.2 m floors).
+        if style == 0 && (8. ..=34.).contains(&h) && len > 7. {
+            let nfloors = ((h - 4.2) / 3.2).floor() as i32;
+            let bays = (len / 2.9).floor() as i32;
+            if nfloors >= 1 && bays >= 1 && rng.f() < 0.5 {
+                let k = (rng.range(0., bays as f32) as i32).min(bays - 1);
+                let cu = u_off + (k as f32 + 0.5) * 2.9;
+                if cu >= 1.05 && cu <= len - 1.05 {
+                    let ce = a + d * cu;
+                    let halfw = 0.92;
+                    let wallp = ce - out * 0.01;
+                    let front = ce + out * 0.86;
+                    let railc = 0x282b30;
+                    let mut built = 0;
+                    for f in 1..=nfloors.min(4) {
+                        if built >= 2 || (f > 1 && rng.f() < 0.42) {
+                            continue;
+                        }
+                        built += 1;
+                        let yb = base + 4.2 + (f - 1) as f32 * 3.2;
+                        m.kind = STONE;
+                        m.beam(
+                            xyz(wallp, yb),
+                            xyz(front, yb),
+                            halfw * 2.,
+                            0.09,
+                            shade(trim, 0.95),
+                        );
+                        m.kind = METAL;
+                        // Front handrail, side returns, posts and a few bars.
+                        m.beam(
+                            xyz(front - d * halfw, yb + 0.94),
+                            xyz(front + d * halfw, yb + 0.94),
+                            0.05,
+                            0.065,
+                            railc,
+                        );
+                        for s in [-1f32, 1.] {
+                            let e = ce + d * (s * halfw) + out * 0.86;
+                            m.beam(xyz(wallp, yb + 0.9), xyz(e, yb + 0.9), 0.05, 0.06, railc);
+                            m.beam(xyz(e, yb + 0.06), xyz(e, yb + 0.94), 0.045, 0.05, railc);
+                        }
+                        for j in [-2., 2.] {
+                            let q = front + d * (j * 0.31);
+                            m.beam(xyz(q, yb + 0.07), xyz(q, yb + 0.94), 0.042, 0.042, railc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rooftop plant: HVAC boxes, stair bulkhead, skylights, water tank, mast.
+    let roof_area = signed.abs() * 0.5;
+    let roof_point = |rng: &mut Rng, spread: f32| -> Vec2 {
+        for _ in 0..4 {
+            let v = ps[(rng.f() * n as f32) as usize % n];
+            let at = p.lerp(v, rng.range(0.06, spread));
+            if inside(at, ps) {
+                return at;
+            }
+        }
+        p
+    };
+    if roof_area > 45. && h > 5. {
+        let units = (1. + (roof_area / 240.).min(3.)) as usize;
+        for _ in 0..units {
+            let at = roof_point(rng, 0.5);
+            let (bw, bd, bh) = (
+                rng.range(1.4, 3.2),
+                rng.range(1.1, 2.4),
+                rng.range(0.7, 1.6),
+            );
+            m.kind = DARK;
+            m.block(
+                xyz(at, top + bh * 0.5 + 0.08),
+                vec3(bw, bh, bd),
+                rng.pick(&[0x747a80, 0x686e74, 0x82878b, 0x5f666c]),
+            );
+            // Dark fan grille on top.
+            m.block(
+                xyz(at, top + bh + 0.11),
+                vec3(bw * 0.62, 0.05, bd * 0.62),
+                0x343a40,
+            );
+        }
+        if roof_area > 110. {
+            let at = roof_point(rng, 0.42);
+            m.kind = STONE;
+            m.block(xyz(at, top + 1.1), vec3(2.4, 2.2, 2.3), shade(trim, 0.86));
+            m.kind = ROOF;
+            m.block(
+                xyz(at, top + 2.25),
+                vec3(2.62, 0.11, 2.5),
+                shade(roof_c, 1.05),
+            );
+        }
+        if roof_area > 140. && style != 1 {
+            for _ in 0..1 + (rng.f() * 1.5) as usize {
+                let at = roof_point(rng, 0.55);
+                m.kind = METAL;
+                m.block(xyz(at, top + 0.1), vec3(1.55, 0.2, 1.2), 0x4a5158);
+                m.kind = GLASS;
+                m.block(xyz(at, top + 0.24), vec3(1.34, 0.14, 1.0), 0x3d6178);
+            }
+        }
+        if style == 0 && roof_area > 64. && h > 9. && rng.f() < 0.34 {
+            let at = roof_point(rng, 0.4);
+            m.kind = METAL;
+            for (sx, sz) in [(-0.55, -0.55), (0.55, -0.55), (-0.55, 0.55), (0.55, 0.55)] {
+                m.block(
+                    xyz(at + vec2(sx, sz), top + 0.36),
+                    vec3(0.1, 0.72, 0.1),
+                    0x3a3f45,
+                );
+            }
+            m.kind = WOOD;
+            m.cone(xyz(at, top + 0.62), 0.86, 0.86, 2.15, 10, 0x6d5744);
+            m.kind = METAL;
+            m.cone(xyz(at, top + 2.77), 0.92, 0., 0.56, 10, 0x555b60);
+        }
+        if h > 34. {
+            let at = roof_point(rng, 0.3);
+            m.kind = METAL;
+            m.block(xyz(at, top + 3.4), vec3(0.085, 6.2, 0.085), 0x8b9298);
+            m.block(xyz(at, top + 5.0), vec3(1.1, 0.05, 0.05), 0x8b9298);
+            m.kind = LIGHT;
+            m.block(xyz(at, top + 6.55), vec3(0.17, 0.17, 0.17), 0xff4a32);
+        }
+    }
+    m.kind = 0.;
+}
+/// Real terrain elevation from AWS/Mapzen terrarium PNG tiles (z14, ~7 m/px
+/// at the equator), cached next to the vector tiles. Returns
+/// (grid, n, step, sea-level-relative-height centre offset). Any failure
+/// yields None and the city stays flat, as before.
+fn elevation(lat: f64, lon: f64) -> Option<(Vec<f32>, usize, f32, f32)> {
+    let zoom: u32 = 14;
+    let nt = (1u32 << zoom) as f64;
+    let width_m = 40075016.69 * lat.to_radians().cos() / nt;
+    let fx = (lon + 180.) / 360. * nt;
+    let fy = (1. - lat.to_radians().tan().asinh() / std::f64::consts::PI) * nt / 2.;
+    let (cx, cy) = (fx * 256., fy * 256.);
+    let ppm = 256. / width_m; // pixels per metre
+    let step = (width_m / 256.) as f32;
+    let n = (1900. / step as f64).ceil() as usize + 1;
+    if !(80..=600).contains(&n) {
+        return None;
+    }
+    let tx0 = ((cx - 950. * ppm) / 256.).floor() as i32;
+    let tx1 = ((cx + 950. * ppm) / 256.).floor() as i32;
+    let ty0 = ((cy - 950. * ppm) / 256.).floor() as i32;
+    let ty1 = ((cy + 950. * ppm) / 256.).floor() as i32;
+    if ty0 < 0 || ty1 >= nt as i32 {
+        return None;
+    }
+    let mut tiles: Vec<(i32, i32, image::RgbImage)> = vec![];
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let wx = tx.rem_euclid(nt as i32);
+            let file = cache().map(|p| p.join(format!("elev-14-{wx}-{ty}.png")));
+            let data = match file.as_ref().and_then(|p| fs::read(p).ok()) {
+                Some(v) if v.len() > 1000 => v,
+                _ => {
+                    let v = get(&format!(
+                        "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/14/{wx}/{ty}.png"
+                    ))
+                    .ok()?;
+                    if let Some(p) = &file {
+                        let _ = fs::write(p, &v);
+                    }
+                    v
+                }
+            };
+            let img = image::load_from_memory(&data).ok()?.to_rgb8();
+            tiles.push((tx, ty, img));
+        }
+    }
+    let px = |x: f64, y: f64| -> f32 {
+        let (tx, ty) = (x.div_euclid(256.) as i32, y.div_euclid(256.) as i32);
+        let img = tiles
+            .iter()
+            .find(|t| t.0 == tx && t.1 == ty)
+            .map(|t| &t.2)
+            .expect("tile");
+        // Bilinear over neighbouring pixels of this tile (edges clamp).
+        let getp = |px: u32, py: u32| {
+            let p = img.get_pixel(px.min(255), py.min(255)).0;
+            p[0] as f32 * 256. + p[1] as f32 + p[2] as f32 / 256. - 32768.
+        };
+        let ix = (x.floor() as i32).rem_euclid(256) as u32;
+        let iy = (y.floor() as i32).rem_euclid(256) as u32;
+        let dx = x - x.floor();
+        let dy = y - y.floor();
+        let x1 = if ix >= 255 { ix } else { ix + 1 };
+        let y1 = if iy >= 255 { iy } else { iy + 1 };
+        getp(ix, iy) * (1. - dx) as f32 * (1. - dy) as f32
+            + getp(x1, iy) * dx as f32 * (1. - dy) as f32
+            + getp(ix, y1) * (1. - dx) as f32 * dy as f32
+            + getp(x1, y1) * dx as f32 * dy as f32
+    };
+    let mut grid = vec![0f32; n * n];
+    for iy in 0..n {
+        for ix in 0..n {
+            let dx = -950. + ix as f64 * step as f64;
+            let dy = -950. + iy as f64 * step as f64;
+            grid[iy * n + ix] = px(cx + dx * ppm, cy + dy * ppm);
+        }
+    }
+    // Two separable box-blur passes (radius 3 samples ~21 m) so roads draped
+    // over the grid don't catch pixel-scale spikes.
+    for _ in 0..2 {
+        let mut tmp = grid.clone();
+        for pass in 0..2 {
+            for iy in 0..n {
+                for ix in 0..n {
+                    let mut sum = 0f32;
+                    let mut cnt = 0f32;
+                    for k in -3i32..=3 {
+                        let (sx, sy) = if pass == 0 {
+                            (ix as i32 + k, iy as i32)
+                        } else {
+                            (ix as i32, iy as i32 + k)
+                        };
+                        if sx >= 0 && sy >= 0 && sx < n as i32 && sy < n as i32 {
+                            sum += tmp[sy as usize * n + sx as usize];
+                            cnt += 1.;
+                        }
+                    }
+                    grid[iy * n + ix] = sum / cnt;
+                }
+            }
+            tmp.copy_from_slice(&grid);
+        }
+    }
+    let centre = sample_grid(&grid, n, step, Vec2::ZERO);
+    for v in &mut grid {
+        *v = ((*v - centre) * 0.8).clamp(-28., 58.);
+    }
+    Some((grid, n, step, (-centre * 0.8).clamp(-60., 3.)))
+}
+pub fn moved((lat, lon): (f64, f64), shift: Vec2) -> (f64, f64) {
+    let metres = 111319.49079;
+    let cos = lat.to_radians().cos();
+    let y = lat.to_radians().tan().asinh() - shift.y as f64 / (6378137. * cos);
+    (
+        y.sinh().atan().to_degrees(),
+        lon + shift.x as f64 / (metres * cos),
+    )
+}
+pub fn positioned((lat, lon): (f64, f64), (to_lat, to_lon): (f64, f64)) -> Vec2 {
+    let scale = 6378137. * lat.to_radians().cos();
+    let east = (to_lon - lon + 180.).rem_euclid(360.) - 180.;
+    vec2(
+        (east.to_radians() * scale) as f32,
+        ((lat.to_radians().tan().asinh() - to_lat.to_radians().tan().asinh()) * scale) as f32,
+    )
+}
+pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
+    let (lat, lon) = if let Some(p) = at { p } else { lookup(q)? };
+    let mut w = World::new(q, true);
+    w.center = Some((lat, lon));
+    let cover = crate::worldcover::Cover::load((lat, lon));
+    w.worldcover = !cover.is_empty();
+    if let Some((g, nn, step, sea)) = elevation(lat, lon) {
+        w.elev_n = nn;
+        w.elev_step = step;
+        w.sea = sea;
+        w.elev = Some(g);
+    }
+
+    let cx = (lon + 180.) / 360. * COUNT;
+    let cy = (1. - lat.to_radians().tan().asinh() / std::f64::consts::PI) * COUNT / 2.;
+    let width = 40075016.69 * lat.to_radians().cos() / COUNT;
+    let mut rng = Rng(881);
+    let url = source()?;
+    let mut buildings: Vec<(Vec<Vec2>, f32, u32)> = vec![];
+    let mut water: Vec<(Vec<Vec2>, Vec<usize>)> = vec![];
+    // (points with hole starts, colour, layer height offset)
+    let mut lands: Vec<(Vec<Vec2>, Vec<usize>, u32, f32)> = vec![];
+    let half = 880. / width;
+    let mut ok = 0;
+    let mut seen = std::collections::HashSet::new();
+    for x in (cx - half).floor() as i32..=(cx + half).floor() as i32 {
+        for y in (cy - half).floor() as i32..=(cy + half).floor() as i32 {
+            let origin = vec2(
+                ((x as f64 - cx) * width) as f32,
+                ((y as f64 - cy) * width) as f32,
+            );
+            let Ok(tile) = fetch(&url, x.rem_euclid(COUNT as i32), y) else {
+                continue;
+            };
+            ok += 1;
+            for l in &tile.layers {
+                if !matches!(
+                    l.name.as_str(),
+                    "transportation" | "water" | "building" | "landuse" | "landcover" | "park"
+                ) {
+                    continue;
+                }
+                let scale = width as f32 / l.extent.max(1) as f32;
+                for f in &l.features {
+                    let class = l.get(f, "class").map(|v| v.s.as_str()).unwrap_or("");
+                    let width = match class {
+                        "motorway" | "trunk" => 13.,
+                        "primary" | "secondary" => 11.4,
+                        "tertiary" => 9.8,
+                        "minor" | "residential" | "unclassified" | "living_street" => 8.,
+                        "service" => 5.8,
+                        _ => 0.,
+                    };
+                    if l.name == "transportation" && (f.kind != 2 || width == 0.) {
+                        continue;
+                    }
+                    let mut land_started = false;
+                    for pts in lines(&f.geometry, origin, scale) {
+                        if pts.len() < 2 {
+                            continue;
+                        }
+                        let a = pts[0];
+                        let b = *pts.last().unwrap();
+                        if l.name != "water"
+                            && !pts.iter().any(|p| p.length_squared() < 882. * 882.)
+                        {
+                            continue;
+                        }
+                        match l.name.as_str() {
+                            "transportation" => {
+                                let key = (a.round().as_ivec2(), b.round().as_ivec2(), pts.len());
+                                if !seen.insert(key) {
+                                    continue;
+                                }
+                                w.road(
+                                    match class {
+                                        "motorway" => "Motorway",
+                                        "primary" | "trunk" => "Main route",
+                                        "secondary" | "tertiary" => "Avenue",
+                                        "service" => "Access road",
+                                        _ => "Local street",
+                                    },
+                                    &pts,
+                                    width,
+                                    width > 8.,
+                                );
+                            }
+                            "building"
+                                if pts.len() >= 3
+                                    && a.length() < 730.
+                                    && buildings.len() < 4900 =>
+                            {
+                                let h = l
+                                    .get(f, "render_height")
+                                    .map(|v| {
+                                        v.f + (v.d + v.u as f64 + v.z as f64 + v.i as f64) as f32
+                                    })
+                                    .unwrap_or(0.);
+                                // Real facade colour from the tile when present,
+                                // else a palette stable for this footprint.
+                                let cen = pts.iter().copied().sum::<Vec2>() / pts.len() as f32;
+                                let colour = l
+                                    .get(f, "colour")
+                                    .or_else(|| l.get(f, "building:colour"))
+                                    .and_then(tile_colour)
+                                    .unwrap_or_else(|| {
+                                        const PAL: [u32; 6] = [
+                                            0xe2c69c, 0xeadcc3, 0xe0a77e, 0xdec8b5, 0xc9c9be,
+                                            0xb9ccd1,
+                                        ];
+                                        let hs = (cen.x.round() as i64).wrapping_mul(73856093)
+                                            ^ (cen.y.round() as i64).wrapping_mul(19349663);
+                                        PAL[hs.rem_euclid(6) as usize]
+                                    });
+                                buildings.push((
+                                    pts,
+                                    if h >= 3. {
+                                        h.min(210.)
+                                    } else {
+                                        rng.range(5., 15.)
+                                    },
+                                    colour,
+                                ));
+                            }
+                            "landuse" | "landcover" | "park"
+                                if pts.len() > 2 && lands.len() < 900 =>
+                            {
+                                let (colour, off) = landuse_style(&l.name, class);
+                                let ring = clip_ring(&pts);
+                                // Earcut only uses boundary vertices: long triangles
+                                // across a big polygon interpolate perimeter heights
+                                // over the interior and sheet across the terrain.
+                                // Small block/park polygons only; the draped base
+                                // grid carries broad areas.
+                                let diag = ring
+                                    .iter()
+                                    .fold((Vec2::splat(1e9), Vec2::splat(-1e9)), |a, p| {
+                                        (a.0.min(*p), a.1.max(*p))
+                                    });
+                                if ring.len() < 3 || (diag.1 - diag.0).length() > 260. {
+                                    // fully outside the loaded grid
+                                } else if area(&ring) > 0. {
+                                    lands.push((ring, vec![], colour, off));
+                                    land_started = true;
+                                } else if land_started {
+                                    if let Some((ps, holes, _, _)) = lands.last_mut() {
+                                        holes.push(ps.len());
+                                        ps.extend(ring);
+                                    }
+                                }
+                            }
+                            "water" if pts.len() > 2 => {
+                                if area(&pts) > 0. {
+                                    water.push((pts, vec![]));
+                                } else if let Some((ps, holes)) = water.last_mut() {
+                                    holes.push(ps.len());
+                                    ps.extend(pts)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ok == 0 {
+        return Err(ERR);
+    }
+    if w.seg.is_empty() {
+        return Err("No drivable streets nearby. Try another spot.");
+    }
+    // Look for a road that continues ahead of the car. A geocoder can
+    // return a civic plaza right by the closed end of a service driveway.
+    let mut candidates = w
+        .seg
+        .iter()
+        .map(|s| {
+            let p = s.closest(Vec2::ZERO).lerp((s.a + s.b) * 0.5, 0.18);
+            let score =
+                p.length() + if s.width < 7. { 110. } else { 0. } + (11. - s.width).max(0.) * 2.;
+            (score, p, s.dir())
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best = f32::MAX;
+    for &(base, p, d) in candidates.iter().take(32) {
+        let mut score = base;
+        for j in 1..=6 {
+            let (s, _, dist) = w.near(p + d * 10. * j as f32);
+            if dist > s.width * 0.42 || s.dir().dot(d).abs() < 0.69 {
+                score += 36.;
+            }
+        }
+        if score < best {
+            w.start = p;
+            best = score;
+        }
+    }
+    // Bench the elevation grid to each road ribbon near the roads, so the
+    // terrain mesh (15 m cells) and the road mesh (tile-point chords) lie in
+    // the same plane there instead of the terrain poking through the road
+    // on crests and side-slopes. The sim drives on this same grid.
+    let mut clear_grid: Option<Vec<f32>> = None;
+    if let Some(grid) = &mut w.elev {
+        let old = grid.clone();
+        let (n, step) = (w.elev_n, w.elev_step);
+        let half = step * (n as f32 - 1.) * 0.5;
+        let mut clearance = vec![1e9f32; n * n];
+        for seg in &w.seg {
+            let hw = seg.width * 0.5;
+            let dir = seg.dir();
+            let normal = vec2(-dir.y, dir.x);
+            let mn = seg.a.min(seg.b) - Vec2::splat(hw + 9.);
+            let mx = seg.a.max(seg.b) + Vec2::splat(hw + 9.);
+            let ix0 = (((mn.x + half) / step).floor() as i32).clamp(0, n as i32 - 1);
+            let ix1 = (((mx.x + half) / step).ceil() as i32).clamp(0, n as i32 - 1);
+            let iy0 = (((mn.y + half) / step).floor() as i32).clamp(0, n as i32 - 1);
+            let iy1 = (((mx.y + half) / step).ceil() as i32).clamp(0, n as i32 - 1);
+            for iy in iy0..=iy1 {
+                for ix in ix0..=ix1 {
+                    let p = vec2(-half + ix as f32 * step, -half + iy as f32 * step);
+                    let q = seg.closest(p);
+                    let rel = p - q;
+                    let dist = rel.length();
+                    if dist > hw + 7. {
+                        continue;
+                    }
+                    let lat = rel.dot(normal).clamp(-hw, hw);
+                    let hl = sample_grid(&old, n, step, q - normal * hw);
+                    let hr = sample_grid(&old, n, step, q + normal * hw);
+                    let rib = hl + (hr - hl) * ((lat + hw) / (2. * hw));
+                    let wgt = 0.92 * (1. - ((dist - hw) / 7.).clamp(0., 1.));
+                    let idx = iy as usize * n + ix as usize;
+                    grid[idx] += (rib - grid[idx]) * wgt;
+                    clearance[idx] = clearance[idx].min(dist - hw);
+                }
+            }
+        }
+        clear_grid = Some(clearance);
+    }
+    let elev_clone = w.elev.clone();
+    let (en, estep) = (w.elev_n, w.elev_step);
+    let ground_at = |p: Vec2| -> f32 {
+        match &elev_clone {
+            Some(g) => sample_grid(g, en.max(2), estep, p),
+            None => 0.,
+        }
+    };
+    // Sea bodies sit at sea level; inland lakes just above their lowest shore.
+    let water_ys: Vec<f32> = water
+        .iter()
+        .map(|(ps, holes)| {
+            if w.elev.is_none() {
+                return 0.044;
+            }
+            let outer = &ps[..holes.first().copied().unwrap_or(ps.len())];
+            // Only in-grid shore points may set the level (far points would
+            // clamp to distant edge heights and float the pond).
+            let near: Vec<Vec2> = outer
+                .iter()
+                .copied()
+                .filter(|q| q.x.abs() <= 980. && q.y.abs() <= 980.)
+                .collect();
+            if near.is_empty() {
+                return w.sea + 0.05;
+            }
+            let cen = near.iter().copied().sum::<Vec2>() / near.len() as f32;
+            if w.ground(cen) < w.sea + 1.2 {
+                w.sea + 0.05
+            } else {
+                near.iter()
+                    .map(|&q| w.ground(q))
+                    .fold(f32::INFINITY, f32::min)
+                    + 0.05
+            }
+        })
+        .collect();
+    let m = &mut w.large;
+    m.kind = LANDUSE;
+    if elev_clone.is_some() {
+        // Draped terrain grid over the loaded area plus an apron to the horizon.
+        let (half, cell, far) = (950f32, 15f32, 4500f32);
+        let cnt = (2. * half / cell).round() as usize;
+        let pt = |x: f32, z: f32| {
+            let p = vec2(x, z);
+            // Dip the terrain mesh toward the analytic surface near roads so
+            // mesh chords between cells can never cover the road ribbon.
+            let low = match &clear_grid {
+                Some(cg) => 0.38 * (1. - (sample_grid(cg, en.max(2), estep, p) / 7.).clamp(0., 1.)),
+                None => 0.,
+            };
+            xyz(p, ground_at(p) - 0.04 - low)
+        };
+        for j in 0..cnt {
+            for i in 0..cnt {
+                let (x0, z0) = (-half + i as f32 * cell, -half + j as f32 * cell);
+                let (a, b, c, d) = (
+                    pt(x0, z0),
+                    pt(x0 + cell, z0),
+                    pt(x0 + cell, z0 + cell),
+                    pt(x0, z0 + cell),
+                );
+                // Broad ground tint by elevation (urban -> hillside -> rock);
+                // small land-use polygons overlay the categories on top.
+                let e = (a.y + c.y) * 0.5;
+                let mut col = lerp_col(0x9aa08e, 0x6d7f56, (e / 26.).clamp(0., 1.));
+                col = lerp_col(col, 0x8d8a7d, ((e - 42.) / 30.).clamp(0., 1.));
+                if let Some(cover_col) = crate::worldcover::tint(cover.at(moved((lat, lon), vec2(x0 + cell * 0.5, z0 + cell * 0.5)))) {
+                    col = lerp_col(col, cover_col, 0.75);
+                }
+                let hsh = (x0 * 12.9898 + z0 * 78.233).sin().abs();
+                col = shade(col, 0.92 + 0.16 * hsh);
+                m.quad(a, b, c, d, col);
+            }
+        }
+        for i in 0..cnt {
+            let x0 = -half + i as f32 * cell;
+            let z0 = -half + i as f32 * cell;
+            m.quad(
+                pt(x0, -half),
+                pt(x0 + cell, -half),
+                pt(x0 + cell, -far),
+                pt(x0, -far),
+                0x9aa08e,
+            );
+            m.quad(
+                pt(x0, far),
+                pt(x0 + cell, far),
+                pt(x0 + cell, half),
+                pt(x0, half),
+                0x9aa08e,
+            );
+            m.quad(
+                pt(-far, z0),
+                pt(-half, z0),
+                pt(-half, z0 + cell),
+                pt(-far, z0 + cell),
+                0x9aa08e,
+            );
+            m.quad(
+                pt(half, z0 + cell),
+                pt(half, z0),
+                pt(far, z0),
+                pt(far, z0 + cell),
+                0x9aa08e,
+            );
+        }
+        for (sx, sz) in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
+            m.quad(
+                pt(sx * half, sz * half),
+                pt(sx * far, sz * half),
+                pt(sx * far, sz * far),
+                pt(sx * half, sz * far),
+                0x9aa08e,
+            );
+        }
+    } else {
+        m.quad(
+            vec3(-2500., -0.03, -2500.),
+            vec3(2500., -0.03, -2500.),
+            vec3(2500., -0.03, 2500.),
+            vec3(-2500., -0.03, 2500.),
+            0x9aa08e,
+        );
+    }
+    // Real land-use polygons from the vector tiles, draped over the terrain.
+    for (ps, holes, colour, off) in &lands {
+        let jy = *off + (ps[0].x * 12.9898 + ps[0].y * 78.233).sin().abs() * 0.004;
+        flat_fill(m, ps, holes, |p| ground_at(p) + jy, *colour);
+    }
+    m.kind = WATER;
+    for ((ps, holes), y) in water.iter().zip(&water_ys) {
+        flat_fill(m, ps, holes, |_| *y, 0x438fa6);
+    }
+    for (ps, h, colour) in buildings {
+        let p = ps.iter().copied().sum::<Vec2>() / ps.len() as f32;
+        if p.distance(w.start) < 9. || p.distance(ps[0]) > 140. {
+            continue;
+        }
+        w.building_walls(&ps);
+        let base = ps
+            .iter()
+            .map(|&q| w.ground(q))
+            .fold(f32::INFINITY, f32::min)
+            - 0.4;
+        building(&mut w, &ps, h, base, colour, &mut rng);
+    }
+    for _ in 0..1600 {
+        let p = vec2(rng.range(-780., 780.), rng.range(-780., 780.));
+        let land = cover.at(moved((lat, lon), p));
+        if let Some(class) = land {
+            if class != 10 && (class != 20 || rng.f() > 0.21)
+                && (class != 50 || rng.f() > 0.035) {
+                continue;
+            }
+        } else if rng.f() > 0.26 {
+            continue;
+        }
+        let (s, _, d) = w.near(p);
+        if d < s.width * 0.5 + 2.
+            || (land != Some(10) && d > 26.)
+            || w.wall_contact(p).is_some()
+            || water
+                .iter()
+                .any(|(ps, h)| inside(p, &ps[..h.first().copied().unwrap_or(ps.len())]))
+        {
+            continue;
+        }
+        let gy = w.ground(p);
+        tree(
+            w.mesh(p),
+            xyz(p, gy - 0.05),
+            rng.range(5., 10.),
+            false,
+            &mut rng,
+        );
+        w.solids.push((p, 0.34));
+    }
+    Ok(w)
+}
+pub struct Job {
+    pub rx: mpsc::Receiver<Res<(World, crate::render::Scene)>>,
+    pub shift: Option<Vec2>,
+}
+pub fn load(q: String, shift: Option<(Vec2, (f64, f64))>) -> Job {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = if q.is_empty() {
+            Ok(coast())
+        } else {
+            city(&q, shift.map(|(d, c)| moved(c, d)))
+        };
+        let _ = tx.send(result.map(|mut w| {
+            let scene = crate::render::Scene::prepare(&mut w);
+            (w, scene)
+        }));
+    });
+    Job {
+        rx,
+        shift: shift.map(|v| v.0),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coordinate_input_and_reprojection() {
+        let center = lookup("43.73, 7.42").unwrap();
+        let next = moved(center, vec2(490., -20.));
+        assert!(next.0 > center.0 && next.1 > center.1);
+        let old = moved(next, vec2(-490., 20.));
+        assert!((old.0 - center.0).abs() < 0.000001 && (old.1 - center.1).abs() < 0.000001);
+        assert!(lookup("95, 20").is_err());
+    }
+    #[test]
+    fn cove_is_not_filled() {
+        let polygon = [
+            vec2(0., 0.),
+            vec2(5., 0.),
+            vec2(5., 5.),
+            vec2(3., 1.),
+            vec2(0., 5.),
+        ];
+        let mut m = Mesh::default();
+        flat_fill(&mut m, &polygon, &[], |_| 0., 0xffffff);
+        assert_eq!(m.vs.len(), 9);
+        let sum: f32 =
+            m.vs.chunks_exact(3)
+                .map(|t| {
+                    area(
+                        &t.iter()
+                            .map(|v| flat(Vec3::from_array(v.pos)))
+                            .collect::<Vec<_>>(),
+                    )
+                    .abs()
+                })
+                .sum();
+        assert!((sum - area(&polygon)).abs() < 0.00001);
+    }
+}

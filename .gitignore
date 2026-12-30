@@ -1,0 +1,5 @@
+/target/
+/dist/
+/outputs/
+/work/
+.DS_Store

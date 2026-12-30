@@ -1,0 +1,528 @@
+use crate::{mesh::*, ui::Ui, world::*};
+use glam::*;
+use glow::{self as gl, HasContext};
+type C = gl::Context;
+type P = gl::Program;
+fn bytes<T>(s: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
+}
+fn program(g: &C, v: &str, f: &str, names: &[&str]) -> P {
+    unsafe {
+        let p = g.create_program().unwrap();
+        for (ty, src) in [(gl::VERTEX_SHADER, v), (gl::FRAGMENT_SHADER, f)] {
+            let sh = g.create_shader(ty).unwrap();
+            g.shader_source(sh, src);
+            g.compile_shader(sh);
+            assert!(
+                g.get_shader_compile_status(sh),
+                "{}",
+                g.get_shader_info_log(sh)
+            );
+            g.attach_shader(p, sh);
+            g.delete_shader(sh);
+        }
+        for (i, name) in names.iter().enumerate() {
+            g.bind_attrib_location(p, i as u32, name)
+        }
+        g.link_program(p);
+        assert!(
+            g.get_program_link_status(p),
+            "{}",
+            g.get_program_info_log(p)
+        );
+        p
+    }
+}
+pub struct Scene {
+    v: Vec<Vertex>,
+    tree: Vec<[f32; 4]>,
+    ranges: Vec<(Vec2, i32, i32)>,
+    city: bool,
+}
+impl Scene {
+    pub fn prepare(w: &mut World) -> Self {
+        let mut v = std::mem::take(&mut w.large.vs);
+        let mut ranges = vec![(Vec2::ZERO, 0, v.len() as i32)];
+        v.reserve(w.meshes.values().map(|m| m.vs.len()).sum());
+        let mut cells: Vec<_> = w.meshes.drain().collect();
+        cells.sort_unstable_by_key(|(key, _)| *key);
+        for ((x, y), m) in cells {
+            ranges.push((
+                (vec2(x as f32, y as f32) + Vec2::splat(0.5)) * CELL,
+                v.len() as i32,
+                m.vs.len() as i32,
+            ));
+            v.extend(m.vs);
+        }
+        let tree = crate::rays::build(&v);
+
+        eprintln!(
+            "{}: {} road segments, {} triangles",
+            w.name,
+            w.seg.len(),
+            v.len() / 3
+        );
+        Self {
+            v,
+            tree,
+            ranges,
+            city: w.city,
+        }
+    }
+}
+impl Renderer {
+    pub fn new(g: C, ui: &Ui) -> Self {
+        unsafe {
+            let prog = program(
+                &g,
+                include_str!("scene.vert"),
+                &[
+                    "#version 150 core\n",
+                    include_str!("environment.glsl"),
+                    include_str!("trace.glsl"),
+                    include_str!("scene.frag"),
+                ]
+                .concat(),
+                &["position", "normal", "color", "kind", "tex"],
+            );
+            let sky = program(
+                &g,
+                SKY,
+                &[
+                    "#version 150 core\n",
+                    include_str!("environment.glsl"),
+                    include_str!("sky.frag"),
+                ]
+                .concat(),
+                &[],
+            );
+            let depth = program(
+                &g,
+                DEPTH,
+                "#version 150 core\nin vec2 uv;in float mat;uniform sampler2D trees;void main(){if(abs(mat-9.)<0.25 && texture(trees,uv).a<0.4) discard;}",
+                &["position", "normal", "color", "kind", "tex"],
+            );
+            let overlay = program(&g, HUD, TEXT, &["position", "tex", "color"]);
+            let world = Buffer::new(&g, &[3, 3, 3, 1, 2]);
+            let dynbuf = Buffer::new(&g, &[3, 3, 3, 1, 2]);
+            let fxbuf = Buffer::new(&g, &[3, 3, 3, 1, 2]);
+            let hud = Buffer::new(&g, &[2, 2, 4]);
+            let font = texture(&g, false);
+            g.tex_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                gl::R8 as i32,
+                1024,
+                1024,
+                0,
+                gl::RED,
+                gl::UNSIGNED_BYTE,
+                gl::PixelUnpackData::Slice(Some(&ui.atlas)),
+            );
+            let shadow = texture(&g, false);
+            g.tex_parameter_i32(
+                gl::TEXTURE_2D,
+                gl::TEXTURE_COMPARE_MODE,
+                gl::COMPARE_REF_TO_TEXTURE as i32,
+            );
+            g.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_COMPARE_FUNC, gl::LEQUAL as i32);
+            g.tex_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                gl::DEPTH_COMPONENT24 as i32,
+                3072,
+                3072,
+                0,
+                gl::DEPTH_COMPONENT,
+                gl::UNSIGNED_INT,
+                gl::PixelUnpackData::Slice(None),
+            );
+            let fb = g.create_framebuffer().unwrap();
+            g.bind_framebuffer(gl::FRAMEBUFFER, Some(fb));
+            g.framebuffer_texture_2d(
+                gl::FRAMEBUFFER,
+                gl::DEPTH_ATTACHMENT,
+                gl::TEXTURE_2D,
+                Some(shadow),
+                0,
+            );
+            g.draw_buffer(gl::NONE);
+            g.read_buffer(gl::NONE);
+            assert_eq!(
+                g.check_framebuffer_status(gl::FRAMEBUFFER),
+                gl::FRAMEBUFFER_COMPLETE
+            );
+            g.bind_framebuffer(gl::FRAMEBUFFER, None);
+            let textures: [(&str, &[u8]); 6] = [
+                ("panorama", include_bytes!("../assets/lago_disola.jpg")),
+                ("paving", include_bytes!("../assets/asphalt_02_diff_2k.jpg")),
+                (
+                    "grain",
+                    include_bytes!("../assets/asphalt_02_nor_gl_1k.jpg"),
+                ),
+                (
+                    "meadow",
+                    include_bytes!("../assets/aerial_grass_rock_diff_2k.jpg"),
+                ),
+                (
+                    "rocks",
+                    include_bytes!("../assets/aerial_grass_rock_nor_gl_1k.jpg"),
+                ),
+                ("trees", include_bytes!("../assets/forest.png")),
+            ];
+            for (i, (name, bytes)) in textures.iter().enumerate() {
+                let unit = 1 + i as u32;
+                g.active_texture(gl::TEXTURE0 + unit);
+                let _tex = texture(&g, false);
+                let img = image::load_from_memory(bytes)
+                    .expect("material texture")
+                    .into_rgba8();
+                g.tex_image_2d(
+                    gl::TEXTURE_2D,
+                    0,
+                    gl::RGBA8 as i32,
+                    img.width() as i32,
+                    img.height() as i32,
+                    0,
+                    gl::RGBA,
+                    gl::UNSIGNED_BYTE,
+                    gl::PixelUnpackData::Slice(Some(img.as_raw())),
+                );
+                for axis in [gl::TEXTURE_WRAP_S, gl::TEXTURE_WRAP_T] {
+                    g.tex_parameter_i32(gl::TEXTURE_2D, axis, gl::REPEAT as i32);
+                }
+                g.tex_parameter_i32(
+                    gl::TEXTURE_2D,
+                    gl::TEXTURE_MIN_FILTER,
+                    gl::LINEAR_MIPMAP_LINEAR as i32,
+                );
+                if g.supported_extensions()
+                    .contains("GL_EXT_texture_filter_anisotropic")
+                {
+                    g.tex_parameter_f32(gl::TEXTURE_2D, 0x84FE, 4.);
+                }
+                g.generate_mipmap(gl::TEXTURE_2D);
+                for p in [prog, sky, depth] {
+                    g.use_program(Some(p));
+                    g.uniform_1_i32(g.get_uniform_location(p, name).as_ref(), unit as i32);
+                }
+            }
+            // Body geometry stays local. Only the inverse pose changes per frame.
+            let car_tree = crate::rays::coupe();
+            g.active_texture(gl::TEXTURE8);
+            let _car = texture(&g, true);
+            let width = crate::rays::WIDTH;
+            g.tex_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA32F as i32,
+                width as i32,
+                (car_tree.len() / width) as i32,
+                0,
+                gl::RGBA,
+                gl::FLOAT,
+                gl::PixelUnpackData::Slice(Some(bytes(&car_tree))),
+            );
+            g.use_program(Some(prog));
+            g.uniform_1_i32(g.get_uniform_location(prog, "carNodes").as_ref(), 8);
+            g.active_texture(gl::TEXTURE7);
+            let bvh = texture(&g, true);
+            g.use_program(Some(prog));
+            g.uniform_1_i32(g.get_uniform_location(prog, "nodes").as_ref(), 7);
+            g.active_texture(gl::TEXTURE0);
+            g.enable(gl::MULTISAMPLE);
+            g.blend_func(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+            eprintln!(
+                "GPU: {} / {}",
+                g.get_parameter_string(gl::RENDERER),
+                g.get_parameter_string(gl::VERSION)
+            );
+            Self {
+                g,
+                world,
+                dynbuf,
+                fxbuf,
+                hud,
+                ranges: vec![],
+                prog,
+                sky,
+                depth,
+                overlay,
+                shadow,
+                fb,
+                font,
+                bvh,
+                city: false,
+            }
+        }
+    }
+    pub fn upload(&mut self, scene: Scene) {
+        let Scene {
+            v,
+            tree,
+            ranges,
+            city,
+        } = scene;
+        self.ranges = ranges;
+        self.city = city;
+        unsafe {
+            let g = &self.g;
+            g.active_texture(gl::TEXTURE7);
+            g.bind_texture(gl::TEXTURE_2D, Some(self.bvh));
+            let width = crate::rays::WIDTH;
+            g.tex_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA32F as i32,
+                width as i32,
+                (tree.len() / width) as i32,
+                0,
+                gl::RGBA,
+                gl::FLOAT,
+                gl::PixelUnpackData::Slice(Some(bytes(&tree))),
+            );
+            g.active_texture(gl::TEXTURE0);
+        }
+        self.world.upload(&self.g, &v, gl::STATIC_DRAW);
+    }
+    fn geometry(&self, view: &View, count: i32, depth: bool) {
+        let g = &self.g;
+        unsafe {
+            g.bind_vertex_array(Some(self.world.vao));
+            for &(p, a, n) in &self.ranges {
+                if a == 0 && !depth
+                    || a != 0
+                        && flat(view.eye).distance_squared(p)
+                            < if depth { 176. * 176. } else { 680. * 680. }
+                {
+                    g.draw_arrays(gl::TRIANGLES, a, n);
+                }
+            }
+            g.bind_vertex_array(Some(self.dynbuf.vao));
+            g.draw_arrays(gl::TRIANGLES, 0, count);
+        }
+    }
+    pub fn draw(
+        &self,
+        frame: &crate::car::Frame,
+        dynm: &Mesh,
+        fx: &Mesh,
+        ui: &Ui,
+        rt: bool,
+        wet: bool,
+    ) {
+        let g = &self.g;
+        let v = &frame.view;
+        let sun = vec3(-0.78, 0.84, -0.27).normalize();
+        let rotation = Mat4::look_at_rh(Vec3::ZERO, -sun, Vec3::Y);
+        let unit = 114. / 3072.;
+        let center = rotation
+            .inverse()
+            .transform_point3((rotation.transform_point3(v.center) / unit).round() * unit);
+        let light = Mat4::orthographic_rh_gl(-57., 57., -57., 57., 1., 290.)
+            * Mat4::look_at_rh(center + sun * 135., center, Vec3::Y);
+        let count = dynm.vs.len() as i32;
+        self.dynbuf.upload(g, &dynm.vs, gl::STREAM_DRAW);
+        unsafe {
+            g.disable(gl::BLEND);
+            g.enable(gl::DEPTH_TEST);
+            g.depth_func(gl::LEQUAL);
+            g.bind_framebuffer(gl::FRAMEBUFFER, Some(self.fb));
+            g.viewport(0, 0, 3072, 3072);
+            g.clear(gl::DEPTH_BUFFER_BIT);
+            g.use_program(Some(self.depth));
+            mat(g, self.depth, "vp", light);
+            self.geometry(v, count, true);
+            g.bind_framebuffer(gl::FRAMEBUFFER, None);
+            g.viewport(0, 0, v.w, v.h);
+            g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+            let globals = |p| {
+                g.use_program(Some(p));
+                vec(g, p, "eye", v.eye);
+                vec(g, p, "sun", sun);
+                val(g, p, "night", v.night);
+                val(g, p, "city", self.city as u8 as f32);
+                val(g, p, "time", v.time);
+            };
+            globals(self.sky);
+            mat(g, self.sky, "inv", v.vp.inverse());
+            g.disable(gl::DEPTH_TEST);
+            g.draw_arrays(gl::TRIANGLES, 0, 3);
+            globals(self.prog);
+            mat(g, self.prog, "vp", v.vp);
+            mat(g, self.prog, "lightVP", light);
+            vec(g, self.prog, "car", v.center);
+            vec(g, self.prog, "heading", v.dir);
+            mat(g, self.prog, "invCar", frame.pose.inverse());
+            mat(g, self.prog, "carPose", frame.pose);
+            val(g, self.prog, "tracing", rt as u8 as f32);
+            val(g, self.prog, "wet", wet as u8 as f32);
+            val(g, self.prog, "brake", frame.braking as u8 as f32);
+            vec(g, self.prog, "paint", col(frame.paint));
+            val(g, self.prog, "movingCount", frame.moving.len() as f32);
+            for (i, (inverse, color)) in frame.moving.iter().enumerate() {
+                mat(g, self.prog, &format!("trafficMatrix[{i}]"), *inverse);
+                vec(g, self.prog, &format!("trafficPaint[{i}]"), *color);
+            }
+            vec(g, self.prog, "resolution", vec3(v.w as f32, v.h as f32, 0.));
+            g.enable(gl::DEPTH_TEST);
+            g.bind_texture(gl::TEXTURE_2D, Some(self.shadow));
+            self.geometry(v, count, false);
+            // Alpha-blended effects (tire smoke): depth-tested against the
+            // scene but writing no depth, drawn before the HUD overlay.
+            if !fx.vs.is_empty() {
+                self.fxbuf.upload(g, &fx.vs, gl::STREAM_DRAW);
+                g.enable(gl::BLEND);
+                g.blend_func(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+                g.depth_mask(false);
+                g.bind_vertex_array(Some(self.fxbuf.vao));
+                g.draw_arrays(gl::TRIANGLES, 0, fx.vs.len() as i32);
+                g.depth_mask(true);
+            }
+            g.disable(gl::DEPTH_TEST);
+            g.enable(gl::BLEND);
+            g.use_program(Some(self.overlay));
+            g.bind_texture(gl::TEXTURE_2D, Some(self.font));
+            self.hud.upload(g, &ui.vs, gl::STREAM_DRAW);
+            g.draw_arrays(gl::TRIANGLES, 0, ui.vs.len() as i32);
+        }
+    }
+    pub fn capture(&self, v: &View, file: &str) {
+        let mut b = vec![0u8; (v.w * v.h * 4) as usize];
+        unsafe {
+            self.g.read_pixels(
+                0,
+                0,
+                v.w,
+                v.h,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                gl::PixelPackData::Slice(Some(&mut b)),
+            );
+            assert_eq!(self.g.get_error(), gl::NO_ERROR);
+        }
+        let img: Vec<u8> = b
+            .chunks_exact(v.w as usize * 4)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        let mut enc =
+            png::Encoder::new(std::fs::File::create(file).unwrap(), v.w as u32, v.h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header().unwrap().write_image_data(&img).unwrap();
+    }
+}
+fn mat(g: &C, p: P, k: &str, m: Mat4) {
+    unsafe {
+        g.uniform_matrix_4_f32_slice(
+            g.get_uniform_location(p, k).as_ref(),
+            false,
+            &m.to_cols_array(),
+        )
+    }
+}
+fn vec(g: &C, p: P, k: &str, v: Vec3) {
+    unsafe { g.uniform_3_f32(g.get_uniform_location(p, k).as_ref(), v.x, v.y, v.z) }
+}
+fn val(g: &C, p: P, k: &str, x: f32) {
+    unsafe { g.uniform_1_f32(g.get_uniform_location(p, k).as_ref(), x) }
+}
+struct Buffer {
+    vao: gl::VertexArray,
+    vbo: gl::Buffer,
+}
+impl Buffer {
+    fn new(g: &C, layout: &[i32]) -> Self {
+        unsafe {
+            let vao = g.create_vertex_array().unwrap();
+            g.bind_vertex_array(Some(vao));
+            let vbo = g.create_buffer().unwrap();
+            g.bind_buffer(gl::ARRAY_BUFFER, Some(vbo));
+            let mut off = 0;
+            for (i, &size) in layout.iter().enumerate() {
+                g.enable_vertex_attrib_array(i as u32);
+                g.vertex_attrib_pointer_f32(
+                    i as u32,
+                    size,
+                    gl::FLOAT,
+                    false,
+                    4 * layout.iter().sum::<i32>(),
+                    off,
+                );
+                off += size * 4;
+            }
+            Self { vao, vbo }
+        }
+    }
+    fn upload<T>(&self, g: &C, s: &[T], usage: u32) {
+        unsafe {
+            g.bind_vertex_array(Some(self.vao));
+            g.bind_buffer(gl::ARRAY_BUFFER, Some(self.vbo));
+            g.buffer_data_u8_slice(gl::ARRAY_BUFFER, bytes(s), usage)
+        }
+    }
+}
+pub struct View {
+    pub eye: Vec3,
+    pub vp: Mat4,
+    pub night: f32,
+    pub time: f32,
+    pub center: Vec3,
+    pub dir: Vec3,
+    pub w: i32,
+    pub h: i32,
+}
+pub struct Renderer {
+    g: C,
+    world: Buffer,
+    dynbuf: Buffer,
+    fxbuf: Buffer,
+    hud: Buffer,
+    ranges: Vec<(Vec2, i32, i32)>,
+    prog: P,
+    sky: P,
+    depth: P,
+    overlay: P,
+    shadow: gl::Texture,
+    fb: gl::Framebuffer,
+    font: gl::Texture,
+    bvh: gl::Texture,
+    city: bool,
+}
+const SKY: &str = "#version 150 core
+out vec2 uv;
+void main(){uv=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(uv,1.,1.);}";
+const HUD: &str = "#version 150 core
+in vec2 position,tex;
+in vec4 color;
+out vec4 tint;
+out vec2 uv;
+void main(){gl_Position=vec4(position,0.,1.);tint=color;uv=tex;}";
+const TEXT: &str = "#version 150 core
+in vec2 uv;
+in vec4 tint;
+uniform sampler2D atlas;
+out vec4 result;
+void main(){result=vec4(tint.rgb,tint.a*texture(atlas,uv).r);}";
+const DEPTH: &str = "#version 150 core
+in vec3 position;in vec2 tex;in float kind;out float mat;out vec2 uv;
+uniform mat4 vp;
+void main(){uv=tex;mat=kind;gl_Position=vp*vec4(position,1.);}";
+fn texture(g: &C, depth: bool) -> gl::Texture {
+    unsafe {
+        let t = g.create_texture().unwrap();
+        g.bind_texture(gl::TEXTURE_2D, Some(t));
+        for k in [gl::TEXTURE_MIN_FILTER, gl::TEXTURE_MAG_FILTER] {
+            g.tex_parameter_i32(
+                gl::TEXTURE_2D,
+                k,
+                if depth { gl::NEAREST } else { gl::LINEAR } as i32,
+            );
+        }
+        for k in [gl::TEXTURE_WRAP_S, gl::TEXTURE_WRAP_T] {
+            g.tex_parameter_i32(gl::TEXTURE_2D, k, gl::CLAMP_TO_EDGE as i32)
+        }
+        t
+    }
+}

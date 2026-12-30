@@ -1,0 +1,930 @@
+use crate::{mesh::*, wheel::Gate, world::*};
+use glam::*;
+use std::f32::consts::*;
+pub const DT: f32 = 1. / 120.;
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Input {
+    pub steer: f32,
+    pub gas: f32,
+    pub brake: f32,
+    pub hand: bool,
+    pub keys: bool,
+    pub gate: Option<Gate>,
+    pub clutch: f32,
+    pub five_speed: bool,
+}
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Car {
+    pub pos: Vec2,
+    pub yaw: f32,
+    pub speed: f32,
+    pub turn: f32,
+    pub rev: bool,
+    pub distance: f32,
+    pub spin: f32,
+    pub lean: f32,
+    pub pitch: f32,
+    pub rate: f32,
+    pub slip: f32,
+    /// Burnout intensity 0..1 (gas and brake held together at low speed).
+    pub burnout: f32,
+    pub damage: f32,
+    /// Front, rear, left, and right body damage.
+    pub dents: Vec4,
+    impact_cooldown: f32,
+    /// Extra rear-wheel spin angle (radians) while the tires are smoking.
+    pub wheelspin: f32,
+    gear_index: usize,
+    shift: f32,
+    load: f32,
+    pub manual: bool,
+    pub neutral: bool,
+    clutch: f32,
+    five_speed: bool,
+}
+/// One tire-smoke puff drifting up and back from the rear wheels.
+#[derive(Clone, Copy)]
+pub struct Smoke {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub age: f32,
+    pub life: f32,
+    pub size: f32,
+    pub seed: f32,
+    pub engine: bool,
+}
+/// One short stretch of rubber laid down by a spinning rear tire.
+#[derive(Clone, Copy)]
+pub struct Skid {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub born: f32,
+    /// Tone jitter 0..1.
+    pub seed: f32,
+}
+pub fn diff(a: f32, b: f32) -> f32 {
+    (a - b + PI).rem_euclid(TAU) - PI
+}
+impl Car {
+    fn impact(&mut self, normal: Vec2, closing: f32) {
+        if closing < 2.5 || self.impact_cooldown > 0. {
+            return;
+        }
+        let severity = ((closing - 1.8) / 32.).powf(1.18).clamp(0.015, 0.75);
+        let f = fwd(self.yaw);
+        let end = -normal.dot(f);
+        let side = -normal.dot(right(f));
+        self.dents = (self.dents + severity * 1.8
+            * vec4(end.max(0.), (-end).max(0.), (-side).max(0.), side.max(0.)))
+            .min(Vec4::ONE);
+        self.damage = (self.damage + severity).min(1.);
+        self.impact_cooldown = 0.25;
+    }
+    pub fn spawn(w: &World, p: Vec2) -> Self {
+        let (s, q, _) = w.near(p);
+        Self {
+            pos: q + right(s.dir()) * s.width * 0.218,
+            yaw: angle(s.dir()),
+            ..Default::default()
+        }
+    }
+    pub fn gear(self) -> usize {
+        if self.rev { 1 } else { self.gear_index + 1 }
+    }
+    pub fn engine_load(self) -> f32 {
+        self.load
+    }
+    pub fn toggle_automatic_reverse(&mut self) -> bool {
+        self.select_gate(None, 0., false);
+        self.rev = !self.rev;
+        self.rev
+    }
+    fn coupled_rpm(self) -> f32 {
+        let ratios = if self.manual && self.five_speed {
+            [423., 275., 199., 132., 66., 66.]
+        } else if self.manual {
+            [423., 275., 199., 151., 104., 66.]
+        } else {
+            [423., 275., 199., 151., 122., 97.]
+        };
+        self.speed.abs() * ratios[self.gear() - 1]
+    }
+    fn clutch_engagement(self) -> f32 {
+        // Fade in drive around mid-travel, with free play at both ends.
+        let t = ((0.75 - self.clutch) / 0.55).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+    pub fn rpm(self) -> f32 {
+        let free = if self.neutral {
+            1.
+        } else {
+            1. - self.clutch_engagement()
+        };
+        let idle = 890. + self.load * (1360. + 4300. * self.burnout);
+        let coupled = self.coupled_rpm().max(idle);
+        (coupled + (890. + self.load * 6550. - coupled) * free).min(7600.)
+    }
+    fn select_gate(&mut self, gate: Option<Gate>, clutch: f32, five_speed: bool) {
+        self.clutch = clutch;
+        let Some(gate) = gate else {
+            if self.manual {
+                self.rev = false;
+                self.gear_index = 0;
+            }
+            self.manual = false;
+            self.neutral = false;
+            return;
+        };
+        if gate == Gate::Reverse && self.speed > 1.25
+            || matches!(gate, Gate::Forward(_)) && self.speed < -1.25
+        {
+            self.neutral = true;
+        } else {
+            self.neutral = gate == Gate::Neutral;
+            self.rev = gate == Gate::Reverse;
+            if let Gate::Forward(gear) = gate {
+                self.gear_index = gear.clamp(1, if five_speed { 5 } else { 6 }) - 1;
+            }
+        }
+        self.manual = true;
+        self.five_speed = five_speed;
+        self.shift = 0.;
+    }
+    pub fn pose(self, w: &World) -> Mat4 {
+        let d = fwd(self.yaw);
+        let r = right(d);
+        let slope = |u: Vec2| (w.ground(self.pos + u) - w.ground(self.pos - u)) * 0.5;
+        let y = if w.near(self.pos).2 > 6. {
+            0.035
+        } else {
+            0.115
+        };
+        Mat4::from_translation(xyz(self.pos, w.ground(self.pos) + y))
+            * Mat4::from_rotation_y(-self.yaw)
+            * Mat4::from_rotation_x(slope(d).atan() + self.pitch)
+            * Mat4::from_rotation_z(slope(r).atan() + self.lean)
+    }
+}
+#[derive(Clone, Copy)]
+struct Npc {
+    road: usize,
+    s: f32,
+    dir: f32,
+    speed: f32,
+    len: f32,
+}
+/// Deterministic city traffic: several cars on the spawn road ahead of the
+/// player plus others spread over nearby and outlying streets.
+fn city_npc(w: &World) -> Vec<Npc> {
+    if !w.city {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rng = Rng(0x51a7);
+    let cands = w.road_candidates(w.start, 24.);
+    let near = w.near(w.start).0;
+    let s0 = near.start + (w.start - near.a).dot(near.dir());
+    for (idx, &(road, _dist, len)) in cands.iter().take(86).enumerate() {
+        let count = if idx == 0 {
+            5
+        } else if idx < 8 {
+            2
+        } else if idx < 34 {
+            1
+        } else if rng.f() < 0.45 {
+            1
+        } else {
+            0
+        };
+        for j in 0..count {
+            let s = if idx == 0 && j == 0 {
+                (s0 + 26.).rem_euclid(len)
+            } else if idx == 0 && j == 1 {
+                (s0 + 62.).rem_euclid(len)
+            } else {
+                rng.range(0., len)
+            };
+            let dir = if idx == 0 && j == 0 {
+                1.
+            } else if idx == 0 && j < 3 {
+                -1.
+            } else if rng.f() < 0.5 {
+                1.
+            } else {
+                -1.
+            };
+            out.push(Npc {
+                road,
+                s,
+                dir,
+                speed: rng.range(6.5, 12.5),
+                len,
+            });
+        }
+    }
+    out
+}
+pub const GATES: usize = 12;
+pub struct Sim {
+    pub car: Car,
+    pub last: Car,
+    pub camera: f32,
+    pub clock: f32,
+    pub road: usize,
+    pub off: bool,
+    pub traffic: Vec<Car>,
+    pub peds: Vec<crate::ped::Ped>,
+    npc: Vec<Npc>,
+    /// Live tire smoke and rubber marks left behind by burnouts.
+    pub smoke: Vec<Smoke>,
+    pub skids: Vec<Skid>,
+    smoke_acc: f32,
+    skid_prev: [Option<Vec2>; 2],
+    fx_seed: u32,
+    /// Target 0-100 km/h launch time in seconds (0.1 ..= 100).
+    pub accel_time: f32,
+    pub elapsed: f32,
+    pub target: usize,
+    pub finished: Option<f32>,
+    pub best: Option<f32>,
+    pub race: bool,
+    pub wet: bool,
+}
+pub const TOP_SPEED: f32 = 400. / 3.6;
+impl Sim {
+    pub fn new(w: &World) -> Self {
+        let c = Car::spawn(w, w.start);
+        Self {
+            car: c,
+            last: c,
+            camera: c.yaw,
+            clock: 0.,
+            off: false,
+            road: 0,
+            traffic: vec![],
+            peds: crate::ped::spawn(w),
+            npc: city_npc(w),
+            smoke: vec![],
+            skids: vec![],
+            smoke_acc: 0.,
+            skid_prev: [None; 2],
+            fx_seed: 0x2545f491,
+            accel_time: 4.0,
+            elapsed: 0.,
+            target: 1,
+            finished: None,
+            best: None,
+            race: false,
+            wet: true,
+        }
+    }
+    pub fn reset(&mut self, w: &World, p: Vec2) {
+        self.car = Car::spawn(w, p);
+        self.last = self.car;
+        self.camera = self.car.yaw;
+        self.smoke.clear();
+        self.skids.clear();
+        self.skid_prev = [None; 2];
+    }
+    pub fn start_race(&mut self, w: &World) {
+        self.reset(w, w.start);
+        self.elapsed = 0.;
+        self.race = true;
+        self.target = 1;
+        self.finished = None;
+    }
+    pub fn render_car(&self, f: f32) -> Car {
+        Car {
+            pos: self.last.pos.lerp(self.car.pos, f),
+            yaw: self.last.yaw + diff(self.car.yaw, self.last.yaw) * f,
+            lean: self.last.lean + (self.car.lean - self.last.lean) * f,
+            pitch: self.last.pitch + (self.car.pitch - self.last.pitch) * f,
+            ..self.car
+        }
+    }
+    pub fn step(&mut self, w: &World, i: Input, traffic: bool) {
+        self.clock += DT;
+        self.traffic.clear();
+        if traffic && !w.city {
+            for j in 0..18 {
+                let dir = if j % 2 == 0 { -1. } else { 1. };
+                let dist = 84.
+                    + j as f32 * w.route_len / 18.
+                    + dir * self.clock * (if dir < 0. { 13. } else { 16. });
+                let (p, d) = w.along(dist);
+                let (_, e) = w.along(dist + 3.);
+                let v = (d + e).normalize_or(d) * dir;
+                self.traffic.push(Car {
+                    pos: p + right(v) * 2.46,
+                    yaw: angle(v),
+                    speed: if dir < 0. { 13. } else { 16. },
+                    spin: self.clock * dir * 39.,
+                    ..Default::default()
+                });
+            }
+        } else if traffic && w.city {
+            // City NPC traffic drives its own lane along real OSM road paths.
+            for n in &mut self.npc {
+                n.s += n.dir * n.speed * DT;
+                if n.s > n.len {
+                    n.s -= n.len;
+                } else if n.s < 0. {
+                    n.s += n.len;
+                }
+                if let Some((p, d, width)) = w.lane_at(n.road, n.s) {
+                    let v = d * n.dir;
+                    self.traffic.push(Car {
+                        pos: p + right(v) * width * 0.218,
+                        yaw: angle(v),
+                        speed: n.speed,
+                        spin: self.clock * n.dir * 39.,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        for p in &mut self.peds {
+            p.step(DT);
+        }
+        self.last = self.car;
+        let c = &mut self.car;
+        c.impact_cooldown = (c.impact_cooldown - DT).max(0.);
+        c.select_gate(i.gate, i.clutch, i.five_speed);
+        let engagement = c.clutch_engagement();
+        let (seg, near, dist) = w.near(c.pos);
+        self.road = seg.road;
+        self.off = dist > seg.width * 0.5 + 0.35;
+        let v = c.speed.abs();
+        let steer = if i.keys {
+            i.steer / (1. + v * v * 0.006)
+        } else {
+            i.steer
+        };
+        c.turn += (steer - c.turn) * (1. - (-DT * if i.keys { 7.5 } else { 28. }).exp());
+        // Traction circle in m/s². Brake force and cornering share the
+        // available tire force. The G29 provides the actual rack demand.
+        let grip: f32 = if self.off {
+            5.5
+        } else if self.wet {
+            9.42
+        } else {
+            11.67
+        };
+        // Burnout: throttle and brake held together at low speed spins the rear
+        // tires against the brakes. The engine flares in first gear, the car
+        // creeps forward slowly and the tires leave smoke and rubber.
+        let both =
+            i.gas > 0.3 && i.brake > 0.3 && !i.hand && !c.rev && !c.neutral && c.clutch < 0.25;
+        let want_burn = both && c.speed.abs() < 14.;
+        c.burnout += ((want_burn as u8 as f32) - c.burnout)
+            * (1. - (-DT * if want_burn { 8. } else { 5. }).exp());
+        let burning = want_burn && c.burnout > 0.45;
+        c.wheelspin = (c.wheelspin + c.burnout * 132. * DT) % TAU;
+        let throttle = if i.hand || (i.brake > 0.06 && !burning) {
+            0.
+        } else {
+            i.gas
+        };
+        let engine_throttle = if c.neutral || engagement == 0. {
+            i.gas
+        } else {
+            throttle
+        };
+        c.load += (engine_throttle - c.load) * (1. - (-DT * 16.).exp());
+        c.shift = (c.shift - DT).max(0.);
+        if !c.manual && !c.rev && engagement > 0.9 && c.shift <= 0. && c.burnout < 0.3 {
+            let gear = c.gear_index;
+            if gear < 5 && c.rpm() > 4720. + throttle * 2180. {
+                c.gear_index += 1;
+            } else if gear > 0 && c.rpm() < 2350. + throttle * 440. {
+                c.gear_index -= 1;
+            }
+            if gear != c.gear_index {
+                c.shift = 0.185;
+            }
+        }
+        // Approximate wheel force for a 1,480 kg 6-speed coupe.
+        let brake_full = (i.brake * 12.1 + if i.hand { 7.9 } else { 0. }).min(grip);
+        // During a burnout the brakes cannot hold the drive torque at the rear
+        // wheels, so only part of the braking force reaches the road.
+        let brake = if burning {
+            brake_full.min(grip * 0.86)
+        } else {
+            brake_full
+        };
+        let d = fwd(c.yaw);
+        let grade = (w.ground(c.pos + d) - w.ground(c.pos - d)) * 0.5;
+        // Road load matches the old coupe below ~100 km/h, then tapers so it
+        // can pull all the way to the 400 km/h limiter instead of capping
+        // itself at the old ~250 km/h terminal speed.
+        let road_drag = 0.179 + v * v * 0.00064 / (1. + (v / 42.).powi(4));
+        let drive_throttle = if c.neutral { 0. } else { throttle * engagement };
+        let engine_drag = if c.neutral {
+            0.
+        } else {
+            0.45 * engagement * (1. - throttle) * v.min(1.)
+        };
+        let rolling = road_drag + engine_drag + if self.off { 1.15 + v * 0.29 } else { 0. };
+        let slope = 9.81 * grade * ((v + throttle * 2.).min(1.));
+        // Launch tuning: 0-100 km/h takes exactly `accel_time` seconds at full
+        // throttle (a linear ramp of a_target below 100 km/h). Above 100 km/h
+        // drive blends up to a floor that still overcomes drag at 400 km/h.
+        let a0 = (100. / 3.6) / self.accel_time.clamp(0.1, 100.);
+        let blend = ((v - 100. / 3.6) / 20.).clamp(0., 1.);
+        let hi = a0.max(1.6);
+        let a_target = (a0 + (hi - a0) * blend * blend * (3. - 2. * blend))
+            * (1. - 0.30 * (v / TOP_SPEED).powi(2));
+        let engine = if c.neutral {
+            0.
+        } else if c.rev {
+            -5.43 * drive_throttle
+        } else if burning {
+            // Drive torque far exceeds tire grip here, so the rears spin and
+            // the car only creeps: net forward acceleration follows a target
+            // curve that fades to zero around 12 km/h.
+            let creep = 1.5 * (1. - v / 3.3);
+            brake + rolling + creep + slope
+        } else if c.manual {
+            let ratio = [1., 0.82, 0.70, 0.60, 0.52, 0.46][c.gear() - 1];
+            let limiter = ((7600. - c.coupled_rpm()) / 400.).clamp(0., 1.);
+            (a_target * ratio + road_drag) * drive_throttle * limiter
+        } else {
+            (a_target + road_drag) * drive_throttle
+        };
+        // Launch traction is not capped by the cornering grip circle; lateral
+        // grip falls away as longitudinal force is used.
+        let force = if c.rev {
+            engine.abs().min(grip).max(brake)
+        } else {
+            engine.abs().max(brake)
+        };
+        // Braking and cornering share the grip circle; launch thrust only
+        // lightly trims lateral grip so hard acceleration still turns in. A
+        // burnout leaves the rear tires sliding, so sideways grip drops too.
+        let lat_use = if c.rev {
+            force
+        } else {
+            brake + 0.75 * engine.max(0.)
+        }
+        .min(grip * 0.95);
+        let lateral = if burning {
+            grip * 0.6
+        } else {
+            let corner_grip = if self.off || i.hand { 1. } else if self.wet { 1.34 } else { 1.42 };
+            (grip * grip - lat_use * lat_use * 0.81).max(0.).sqrt() * corner_grip
+        };
+        let old = c.speed;
+        let engine = if c.rev {
+            engine.clamp(-grip, grip)
+        } else {
+            engine
+        };
+        let power = 1. - 0.85 * c.damage.powf(1.45);
+        let damage_drag = 0.002 * c.damage.powi(3) * v * v;
+        c.speed += (engine * power - slope) * DT;
+        c.speed = c.speed.signum() * (c.speed.abs() - (rolling + brake + damage_drag) * DT).max(0.);
+        c.speed = c.speed.clamp(-11., TOP_SPEED);
+        // Steering response uses the lateral grip left after longitudinal use.
+        let demand = c.speed * (c.turn * 0.58).tan() / 2.65;
+        let limit = (lateral / v.max(1.)).min(1.91);
+        let target = demand.clamp(-limit, limit) * if i.hand { 1.48 } else { 1. };
+        let response = if i.hand { 7. } else { 17. };
+        c.rate += (target - c.rate) * (1. - (-DT * response).exp());
+        let slip = if burning {
+            // Spinning rears walk the tail side to side and step out a little
+            // when steering, giving the burnout a loose fishtail.
+            c.burnout * (0.085 * (self.clock * 6.9).sin() + 0.06 * c.turn)
+        } else if i.hand {
+            -c.turn * 0.35
+        } else {
+            let slide = if self.off { 0.002 } else { 0.00085 };
+            -slide * (demand - target) * v
+        };
+        c.slip += (slip.clamp(-0.38, 0.38) - c.slip) * (1. - (-DT * 6.).exp());
+        c.lean += ((c.rate * c.speed * 0.0039).clamp(-0.061, 0.061) - c.lean) * DT * 7.;
+        let accel = (c.speed - old) / DT;
+        c.pitch += ((0.0024 * accel).clamp(-0.033, 0.029) - c.pitch) * (1. - (-DT * 9.).exp());
+        c.yaw = diff(c.yaw + c.rate * DT * v.min(1.), 0.);
+        let beta = (1.28 * c.rate / c.speed.abs().max(2.)) * c.speed.signum();
+        c.pos += fwd(c.yaw + beta + c.slip) * c.speed * DT;
+        c.distance += c.speed.abs() * DT;
+        c.spin = (c.spin + c.speed * DT / 0.343) % TAU;
+        // Rear tire rubber and smoke. Handbrake slides at speed also mark the
+        // road, while only a burnout (throttle + brake) produces smoke.
+        let marking = burning || (i.hand && v > 3. && !c.rev);
+        let f = fwd(c.yaw);
+        let r = right(f);
+        for (k, s) in [-1f32, 1.].into_iter().enumerate() {
+            if !marking {
+                self.skid_prev[k] = None;
+                continue;
+            }
+            let wheel = c.pos + f * 1.39 + r * (s * 0.895);
+            if let Some(prev) = self.skid_prev[k] {
+                if prev.distance_squared(wheel) > 0.02 {
+                    if self.skids.len() >= 1400 {
+                        self.skids.drain(..150);
+                    }
+                    self.fx_seed = self.fx_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let seed = (self.fx_seed & 0xff) as f32 / 255.;
+                    self.skids.push(Skid {
+                        a: w.surface(prev) + Vec3::Y * 0.012,
+                        b: w.surface(wheel) + Vec3::Y * 0.012,
+                        born: self.clock,
+                        seed,
+                    });
+                    self.skid_prev[k] = Some(wheel);
+                }
+            } else {
+                self.skid_prev[k] = Some(wheel);
+            }
+        }
+        if burning {
+            self.smoke_acc += DT * 135. * c.burnout;
+            let cv = f * c.speed;
+            while self.smoke_acc >= 1. {
+                self.smoke_acc -= 1.;
+                self.fx_seed = self.fx_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let sd = self.fx_seed;
+                let u = |shift: u32| ((sd >> shift) & 0xff) as f32 / 255.;
+                let s = if sd & 1 == 0 { -1. } else { 1. };
+                let lat = r * (s * (0.35 + 0.95 * u(8)) + (u(16) - 0.5) * 0.8);
+                let along = f * ((u(24) - 0.85) * 1.5) * c.speed.signum();
+                let at = c.pos + f * 1.42 + r * (s * 0.895);
+                if self.smoke.len() >= 320 {
+                    self.smoke.remove(0);
+                }
+                self.smoke.push(Smoke {
+                    pos: w.surface(at) + Vec3::Y * (0.06 + 0.10 * u(8)),
+                    vel: vec3(
+                        cv.x * 0.22 + lat.x + along.x,
+                        0.55 + 0.8 * u(32),
+                        cv.y * 0.22 + lat.y + along.y,
+                    ),
+                    age: 0.,
+                    life: 1.35 + 1.15 * u(40),
+                    size: 0.34 + 0.26 * u(48),
+                        seed: u(8) * 53.7 + u(16) * 11.3,
+                        engine: false,
+                });
+            }
+            let clock = self.clock;
+            self.skids.retain(|s| clock - s.born < 55.);
+        } else if !self.smoke.is_empty() {
+            self.smoke_acc = 0.;
+        }
+        if c.damage > 0.68 && (self.clock * 18.).floor() != ((self.clock - DT) * 18.).floor() && self.smoke.len() < 320 {
+            let at = c.pos + f * 1.45;
+            self.smoke.push(Smoke {
+                pos: w.surface(at) + Vec3::Y * 0.76,
+                vel: xyz(f * c.speed * 0.23 + r * (self.clock * 8.).sin() * 0.55, 0.8),
+                age: 0., life: 2.6, size: 0.42, seed: self.clock % 60., engine: true,
+            });
+        }
+        if !self.smoke.is_empty() {
+            self.smoke.retain_mut(|p| {
+                p.age += DT;
+                if p.age >= p.life {
+                    return false;
+                }
+                let drag = (-DT * 1.85).exp();
+                p.vel.x *= drag;
+                p.vel.z *= drag;
+                p.vel.y = p.vel.y * (-DT * 1.15).exp() + 0.62 * DT;
+                p.pos += p.vel * DT;
+                true
+            });
+        }
+        let clock = self.clock;
+        self.skids
+            .retain(|s| clock - s.born < 55. && flat(s.a).distance_squared(c.pos) < 420. * 420.);
+        if let Some((position, normal)) = w.wall_contact(c.pos) {
+            let closing = -(fwd(c.yaw) * c.speed).dot(normal);
+            c.impact(normal, closing);
+            c.pos = position;
+            if closing > 0. {
+                c.speed *= -0.13;
+            }
+        }
+        if self.off {
+            for &(p, r) in &w.solids {
+                let d = c.pos - p;
+                if d.length_squared() < (r + 1.05).powi(2) {
+                    let normal = d.normalize_or(Vec2::X);
+                    let closing = -(fwd(c.yaw) * c.speed).dot(normal);
+                    if closing > 0. {
+                        c.impact(normal, closing);
+                        c.speed *= -0.13;
+                    }
+                    c.pos = p + normal * (r + 1.06);
+                }
+            }
+        }
+        for other in &self.traffic {
+            if c.pos.distance_squared(other.pos) < 8.41 {
+                let d = (c.pos - other.pos).normalize_or(Vec2::X);
+                let velocity = c.speed * fwd(c.yaw);
+                c.impact(d, -(velocity - other.speed * fwd(other.yaw)).dot(d));
+                if velocity.dot(d) < 0. {
+                    c.speed *= -0.2
+                }
+                c.pos = other.pos + d * 2.91;
+            }
+        }
+        let water = !w.city && w.ground(c.pos) < -4.5;
+        if water
+            || dist > 90.
+            || (!w.city
+                && near.x < 160.
+                && dist > 5.82
+                && (c.pos - near).dot(right(seg.dir())) < 0.)
+        {
+            if water || dist > 90. {
+                if water {
+                    c.impact(-fwd(c.yaw), c.speed.abs().max(7.));
+                }
+                *c = Car { damage: c.damage, dents: c.dents, ..Car::spawn(w, near) };
+                self.last = *c;
+                self.camera = c.yaw;
+            } else {
+                let normal = right(seg.dir());
+                c.impact(normal, -(fwd(c.yaw) * c.speed).dot(normal));
+                c.pos = near - right(seg.dir()) * 5.81;
+                c.speed *= 0.92;
+            }
+        }
+        self.camera += diff(c.yaw, self.camera) * (1. - (-DT * 8.8).exp());
+        if self.race {
+            if self.elapsed > 0. || c.speed.abs() > 0.15 {
+                self.elapsed += DT;
+            }
+            let goal = w.along(w.route_len * self.target as f32 / GATES as f32).0;
+            if c.pos.distance(goal) < 7.6 {
+                self.target += 1;
+                if self.target > GATES {
+                    self.finished = Some(self.elapsed);
+                    self.best = Some(self.best.unwrap_or(f32::MAX).min(self.elapsed));
+                    self.race = false;
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn straight() -> World {
+        let mut w = World::new("Test", true);
+        w.road("Street", &[vec2(0., 500.), vec2(0., -500.)], 10., true);
+        w
+    }
+    #[test]
+    fn g29_clutch_cuts_drive_in_automatic_and_manual() {
+        use crate::{
+            rig::{Transmission, Tuning},
+            wheel::{Profile, Report},
+        };
+        let w = straight();
+        let profile = Profile::default();
+        for transmission in [Transmission::Automatic, Transmission::HPattern] {
+            let mut s = Sim::new(&w);
+            let mut tune = Tuning::default();
+            tune.transmission = transmission;
+            let mut bytes = [8, 0, 1, 0, 0, 128, 0, 255, 0, 128, 128, 0];
+            let held = tune.wheel_input(&profile, Report::parse(&bytes).unwrap());
+            for _ in 0..120 {
+                s.step(&w, held, false);
+            }
+            assert_eq!(s.car.speed, 0.);
+            assert!(s.car.rpm() > 5000.);
+            bytes[8] = 255;
+            let released = tune.wheel_input(&profile, Report::parse(&bytes).unwrap());
+            for _ in 0..120 {
+                s.step(&w, released, false);
+            }
+            assert!(s.car.speed > 5.);
+        }
+    }
+    #[test]
+    fn manual_hold_neutral_clutch_and_reverse() {
+        let w = straight();
+        let mut s = Sim::new(&w);
+        let mut drive = |gate, clutch, ticks| {
+            for _ in 0..ticks {
+                s.step(
+                    &w,
+                    Input {
+                        gate: Some(gate),
+                        clutch,
+                        gas: 1.,
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
+            s.car
+        };
+        let c = drive(Gate::Neutral, 0., 120);
+        assert!(c.neutral && c.speed == 0. && c.rpm() > 6000.);
+        assert_eq!(drive(Gate::Forward(1), 1., 120).speed, 0.);
+        let feathered = drive(Gate::Forward(1), 0.5, 120);
+        assert!((0.5..5.).contains(&feathered.speed));
+        let c = drive(Gate::Forward(1), 0., 360);
+        assert!(c.speed > 12. && c.gear() == 1);
+        let higher = drive(Gate::Forward(2), 0., 1);
+        assert_eq!(higher.gear(), 2);
+        assert!(higher.rpm() < c.rpm());
+        let blocked = drive(Gate::Reverse, 0., 1);
+        assert!(blocked.neutral && blocked.speed > 0.);
+        s.reset(&w, Vec2::ZERO);
+        s.step(
+            &w,
+            Input {
+                gate: Some(Gate::Reverse),
+                gas: 1.,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(s.car.rev && s.car.speed < 0.);
+        s.step(&w, Input::default(), false);
+        assert!(!s.car.manual && !s.car.rev);
+    }
+    #[test]
+    fn usb_motion_braking_and_reverse() {
+        let w = straight();
+        let mut s = Sim::new(&w);
+        let mut report = [8, 0, 0, 0, 0, 128, 255, 255, 255, 128, 128, 0];
+        let read = |b: &[u8]| {
+            crate::wheel::Profile::default().decode(crate::wheel::Report::parse(b).unwrap())
+        };
+        for _ in 0..120 {
+            s.step(&w, read(&report), false);
+        }
+        assert_eq!(s.car.speed, 0.);
+        report[6] = 0;
+        for _ in 0..240 {
+            s.step(&w, read(&report), false);
+        }
+        assert!(s.car.speed > 12. && s.car.pos.y < -10.);
+        report[5] = 165;
+        for _ in 0..40 {
+            s.step(&w, read(&report), false);
+        }
+        assert!(s.car.yaw > 0.1 && s.car.pos.x > 2.6);
+        report[6] = 255;
+        report[7] = 0;
+        for _ in 0..240 {
+            s.step(&w, read(&report), false);
+        }
+        assert_eq!(s.car.speed, 0.);
+        s.car.rev = true;
+        report[6] = 0;
+        report[7] = 255;
+        for _ in 0..120 {
+            s.step(&w, read(&report), false);
+        }
+        assert!(s.off && s.car.speed < -2.);
+        s.reset(&w, Vec2::ZERO);
+        s.car.rev = true;
+        report[5] = 128;
+        for _ in 0..120 {
+            s.step(&w, read(&report), false);
+        }
+        assert!(s.car.speed < -4. && s.car.pos.y > 2.);
+    }
+    #[test]
+    fn throttle_and_brake_burnout() {
+        let w = straight();
+        let mut s = Sim::new(&w);
+        let both = Input {
+            gas: 1.,
+            brake: 1.,
+            ..Default::default()
+        };
+        for _ in 0..(120 * 3) {
+            s.step(&w, both, false);
+        }
+        assert!(s.car.burnout > 0.9, "burnout {}", s.car.burnout);
+        assert!(
+            s.car.speed > 0.5 && s.car.speed < 4.,
+            "burnout should creep, speed {}",
+            s.car.speed
+        );
+        assert!(
+            s.car.rpm() > 5000.,
+            "engine should flare, rpm {}",
+            s.car.rpm()
+        );
+        assert!(s.smoke.len() > 20, "smoke puffs {}", s.smoke.len());
+        assert!(s.skids.len() > 4, "skid segments {}", s.skids.len());
+        assert!(s.car.wheelspin > 0.);
+        // Lifting off: the engine settles and the smoke dissipates; the car
+        // then rolls to a stop under the brakes.
+        for _ in 0..(120 * 2) {
+            s.step(&w, Input::default(), false);
+        }
+        assert!(s.car.burnout < 0.05 && s.car.speed < 4.);
+        let live = s.smoke.len();
+        for _ in 0..(120 * 3) {
+            s.step(
+                &w,
+                Input {
+                    brake: 1.,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert!(s.car.speed == 0. && s.smoke.len() < live);
+        // At speed, both pedals is ordinary braking, not a burnout.
+        let mut fast = Sim::new(&w);
+        for _ in 0..(120 * 6) {
+            fast.step(
+                &w,
+                Input {
+                    gas: 1.,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert!(fast.car.speed > 16.);
+        let before = fast.car.speed;
+        for _ in 0..60 {
+            fast.step(&w, both, false);
+        }
+        assert!(fast.car.burnout < 0.05 && fast.car.speed < before - 3.);
+        assert!(fast.smoke.is_empty());
+    }
+    #[test]
+    fn wet_braking_and_shift_response() {
+        let w = straight();
+        let stop = |wet: bool| {
+            let mut sim = Sim::new(&w);
+            sim.wet = wet;
+            for _ in 0..720 {
+                sim.step(
+                    &w,
+                    Input {
+                        gas: 1.,
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
+            assert!(sim.car.gear() >= 3);
+            assert!(sim.car.speed > 28.);
+            sim.car.speed = 28.;
+            let start = sim.car.distance;
+            for _ in 0..520 {
+                sim.step(
+                    &w,
+                    Input {
+                        brake: 1.,
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
+            assert_eq!(sim.car.speed, 0.);
+            sim.car.distance - start
+        };
+        let (wet, dry) = (stop(true), stop(false));
+        eprintln!("Braking distance from 28 m/s, wet {wet:.1} m, dry {dry:.1} m");
+        assert!(wet > dry + 4. && wet < 48.);
+    }
+    #[test]
+    fn timed_lap() {
+        let w = coast();
+        let mut s = Sim::new(&w);
+        s.start_race(&w);
+        let mut dist = 0.;
+        let mut worst = 0f32;
+        for _ in 0..(120 * 370) {
+            let (p, d) = w.along(dist);
+            dist += (s.car.pos - p).dot(d).clamp(-0.25, 0.25);
+            worst = worst.max((s.car.pos - p).dot(right(d)).abs());
+            let (ahead, dir) = w.along(dist + 12.);
+            let target = ahead + right(dir) * 2.35;
+            let lateral = (target - s.car.pos).dot(right(fwd(s.car.yaw)));
+            let steer = (5.3 * lateral / target.distance_squared(s.car.pos)).atan() / 0.58;
+            let i = Input {
+                steer: steer.clamp(-1., 1.),
+                gas: ((19. - s.car.speed) * 0.7).clamp(0., 1.),
+                ..Default::default()
+            };
+            s.step(&w, i, false);
+            if !s.race {
+                break;
+            }
+        }
+        eprintln!(
+            "Lap {:.0} m, worst offset {worst}, clock {:.1}, {} gates",
+            w.route_len,
+            s.elapsed,
+            s.target - 1
+        );
+        assert!(worst < 5.4 && s.finished.is_some());
+    }
+}
