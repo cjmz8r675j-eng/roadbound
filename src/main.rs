@@ -1,3 +1,4 @@
+mod autopilot;
 mod car;
 mod coupe;
 mod custom_car;
@@ -99,6 +100,7 @@ struct Game {
     route_job: Option<std::sync::mpsc::Receiver<Result<maps::Route, &'static str>>>,
     route: Option<maps::Route>,
     route_line: Vec<Vec2>,
+    auto: autopilot::Auto,
     guidance: Option<maps::Guidance>,
     guidance_refresh: Instant,
     reroute_after: Instant,
@@ -146,6 +148,7 @@ impl Game {
             route_job: None,
             route: None,
             route_line: vec![],
+            auto: Default::default(),
             guidance: None,
             guidance_refresh: now,
             reroute_after: now,
@@ -474,6 +477,7 @@ impl Game {
                 });
             }
             K::H => self.hud = !self.hud,
+            K::O => self.toggle_autopilot(),
             K::N => {
                 self.dusk = !self.dusk;
                 self.set(Menu::Drive);
@@ -566,6 +570,20 @@ impl Game {
             maps::moved(center, self.sim.car.pos),
             self.search.trim().to_owned(),
         ));
+    }
+    fn toggle_autopilot(&mut self) {
+        self.auto.on = !self.auto.on;
+        self.auto.done = false;
+        if self.auto.on {
+            let route = self.route.is_some() && self.route_line.len() >= 2;
+            self.toast(if route {
+                "Autopilot on   /   following the route"
+            } else {
+                "Autopilot on   /   following the road"
+            });
+        } else {
+            self.toast("Autopilot off");
+        }
     }
     fn start_travel(&mut self) {
         if self.job.is_none() && !self.search.trim().is_empty() {
@@ -821,6 +839,9 @@ fn main() -> Result<(), String> {
     game.wet = !args.iter().any(|s| s == "--dry");
     game.weather_override = !game.wet;
     game.hud = !args.iter().any(|s| s == "--no-hud");
+    if args.iter().any(|s| s == "--autopilot") {
+        game.auto.on = true;
+    }
     if !smoke && args.iter().any(|s| s == "--wheel") {
         game.set(Menu::Wheel);
     }
@@ -1111,6 +1132,28 @@ fn main() -> Result<(), String> {
                 assert!(game.rig.calibrating && game.setup.clutch_only);
             }
         }
+        // Autopilot replaces the driver's inputs while engaged. With a route it
+        // drives to the destination; without one it follows the current road.
+        if game.auto.on && game.menu == Menu::Drive {
+            if !smoke && (input.brake > 0.25 || input.hand || input.steer.abs() > 0.6) {
+                game.auto.on = false;
+                game.auto.done = false;
+                game.toast("Autopilot off   /   manual control");
+            } else {
+                let route = if game.route.is_some() {
+                    game.route_line.as_slice()
+                } else {
+                    &[]
+                };
+                let arrived = game.guidance.as_ref().is_some_and(|g| g.arrived);
+                input = game.auto.input(&game.w, &game.sim.car, route, arrived);
+                if game.auto.done {
+                    game.auto.on = false;
+                    game.auto.done = false;
+                    game.toast("Autopilot   /   destination reached");
+                }
+            }
+        }
         let active = game.menu == Menu::Drive && (focused || smoke);
         if focused && !smoke && !matches!(game.menu, Menu::Travel | Menu::Gps) {
             game.rig.connect_feedback(&sdl, &game.wheel, now);
@@ -1221,6 +1264,7 @@ fn main() -> Result<(), String> {
                 fps,
                 game.rt,
                 game.rig.feedback_badge(),
+                game.auto.on,
                 &game.route_line,
                 game.route.as_ref().map(|r| r.name.as_str()),
                 game.guidance.as_ref(),

@@ -318,6 +318,7 @@ impl Ui {
         fps: f32,
         rt: bool,
         feedback: Option<(&str, bool)>,
+        autopilot: bool,
         route: &[Vec2],
         destination: Option<&str>,
         guidance: Option<&crate::maps::Guidance>,
@@ -370,6 +371,10 @@ impl Ui {
         if let Some((label, active)) = feedback {
             self.panel(23., 93., 131., 29., 9., INK, 0.84);
             self.center(88.5, 100., label, 14., if active { MINT } else { GOLD });
+        }
+        if autopilot {
+            self.panel(23., 128., 131., 29., 9., INK, 0.84);
+            self.center(88.5, 135., "AUTOPILOT", 14., MINT);
         }
         self.panel(x - 278., 22., 255., 43., 12., INK, 0.8);
         self.text(
