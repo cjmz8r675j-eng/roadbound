@@ -844,8 +844,10 @@ impl Ui {
                 "Finding roads and route..."
             } else if gps {
                 "RETURN  Navigate     /     TAB  Clear route"
+            } else if query.trim().is_empty() {
+                "Type your full destination, then choose:"
             } else {
-                "Choose what happens at your destination:"
+                "Click a button or press Return to Navigate:"
             },
             18.,
             MINT,
@@ -853,14 +855,14 @@ impl Ui {
         if !gps {
             for (i, (title, subtitle)) in [
                 (
-                    "1  NAVIGATE",
+                    "NAVIGATE",
                     if on_map {
                         "Turn-by-turn from here"
                     } else {
                         "Load a starting map first"
                     },
                 ),
-                ("2  DRIVE THERE", "Load destination for free driving"),
+                ("DRIVE THERE", "Load destination for free driving"),
             ]
             .into_iter()
             .enumerate()
@@ -888,7 +890,7 @@ impl Ui {
             ]
         } else {
             [
-                "1 navigates from your current real-world map; 2 starts there.",
+                "Finish typing, then click Navigate or Drive there. Return navigates.",
                 "Place lookup uses Nominatim; streets come from OpenFreeMap.",
                 "© OpenStreetMap contributors   /   openstreetmap.org/copyright",
             ]

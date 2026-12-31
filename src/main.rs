@@ -33,7 +33,35 @@ use sim::*;
 use std::time::{Duration, Instant};
 use wheel::*;
 
-#[derive(PartialEq, Eq, Copy, Clone)]
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+enum TextAction {
+    None,
+    Backspace,
+    Navigate,
+    ClearRoute,
+    LoadMap,
+}
+/// Destination fields swallow printable keys. Number and letter shortcuts must
+/// never fire while the driver is still typing a place name or street number;
+/// explicit actions are Return (Navigate), Tab (map/clear) or clicking a button.
+fn text_action(menu: Menu, k: K, has_query: bool, busy: bool) -> TextAction {
+    match menu {
+        Menu::Travel => match k {
+            K::Backspace => TextAction::Backspace,
+            K::Return | K::KpEnter if has_query && !busy => TextAction::Navigate,
+            K::Tab if !busy => TextAction::LoadMap,
+            _ => TextAction::None,
+        },
+        Menu::Gps => match k {
+            K::Backspace => TextAction::Backspace,
+            K::Return | K::KpEnter if has_query && !busy => TextAction::Navigate,
+            K::Tab => TextAction::ClearRoute,
+            _ => TextAction::None,
+        },
+        _ => TextAction::None,
+    }
+}
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
 enum Menu {
     Drive,
     Pause,
@@ -369,17 +397,17 @@ impl Game {
             });
             return true;
         }
-        if self.menu == Menu::Gps {
-            match k {
-                K::Backspace => {
+        if matches!(self.menu, Menu::Gps | Menu::Travel) {
+            // While typing a destination, printable keys belong to the text
+            // field. Only Backspace, Return (Navigate) and Tab act on the menu,
+            // so typing "1 Main St" cannot fire a button shortcut mid-address.
+            let busy = self.route_job.is_some() || self.job.is_some();
+            match text_action(self.menu, k, !self.search.trim().is_empty(), busy) {
+                TextAction::Backspace => {
                     self.search.pop();
                 }
-                K::Return | K::KpEnter
-                    if self.route_job.is_none() && !self.search.trim().is_empty() =>
-                {
-                    self.start_navigation();
-                }
-                K::Tab => {
+                TextAction::Navigate => self.start_navigation(),
+                TextAction::ClearRoute => {
                     self.route_job = None;
                     self.route = None;
                     self.guidance = None;
@@ -387,21 +415,10 @@ impl Game {
                     self.set(Menu::Drive);
                     self.toast("GPS route cleared");
                 }
-                _ => {}
-            }
-            return true;
-        }
-        if self.menu == Menu::Travel {
-            match k {
-                K::Backspace => {
-                    self.search.pop();
-                }
-                K::Num1 | K::N => self.start_navigation(),
-                K::Num2 | K::Return | K::KpEnter => self.start_travel(),
-                K::Tab if self.job.is_none() => {
+                TextAction::LoadMap => {
                     self.job = Some(maps::load(String::new(), None));
                 }
-                _ => {}
+                TextAction::None => {}
             }
             return true;
         }
@@ -1367,4 +1384,50 @@ fn main() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod destination_typing_tests {
+    use super::*;
+    #[test]
+    fn typing_a_address_never_fires_navigation_or_travel() {
+        for menu in [Menu::Travel, Menu::Gps] {
+            for k in [
+                K::Num1,
+                K::Num2,
+                K::N,
+                K::A,
+                K::Space,
+                K::Period,
+                K::Comma,
+                K::Minus,
+            ] {
+                assert_eq!(
+                    text_action(menu, k, true, false),
+                    TextAction::None,
+                    "{menu:?} acted on {k:?} while typing"
+                );
+            }
+            assert_eq!(
+                text_action(menu, K::Backspace, true, false),
+                TextAction::Backspace
+            );
+            // Return only submits once there is a destination and no lookup is
+            // already running.
+            assert_eq!(
+                text_action(menu, K::Return, true, false),
+                TextAction::Navigate
+            );
+            assert_eq!(text_action(menu, K::Return, false, false), TextAction::None);
+            assert_eq!(text_action(menu, K::Return, true, true), TextAction::None);
+        }
+        assert_eq!(
+            text_action(Menu::Travel, K::Tab, true, false),
+            TextAction::LoadMap
+        );
+        assert_eq!(
+            text_action(Menu::Gps, K::Tab, true, false),
+            TextAction::ClearRoute
+        );
+    }
 }
