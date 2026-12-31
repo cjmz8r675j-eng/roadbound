@@ -711,7 +711,7 @@ impl Ui {
                 "M   /   F3",
                 "Travel     /     GPS route on real-world maps",
             ),
-            ("N   /   R", "Day or night     /     Recover and repair"),
+            ("N   /   R", "Day / golden / night    /    Repair"),
             (
                 "T",
                 if city {

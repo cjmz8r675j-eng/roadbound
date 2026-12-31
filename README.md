@@ -51,7 +51,7 @@ Press **G** or **F2** to pause and open the wheel panel. Click the tabs, drag th
 | T | Start or restart the 12-gate time trial on Azure Pass |
 | Y | Toggle NPC traffic (Azure Pass and cities) |
 | W + S (or both pedals) | Burnout while slow: spin the rear tires, smoke and rubber, creep forward |
-| N / K | Switch day and night or mute engine sound |
+| N / K | Cycle daylight → golden hour → night, or mute engine sound |
 | E | Cycle engine sounds |
 | F4 | Start or stop the Quest USB VR bridge |
 | F | Toggle full screen |
@@ -91,6 +91,42 @@ The bridge listens only on the Mac's loopback address. Headset frames use two 76
 ## Rendering (Ultra RT)
 
 With ray tracing on (the default, toggle with **L**), specular rays are traced through a triangle BVH stored in a texture (`src/rays.rs`, `src/trace.glsl`): the player's car paint/glass/chrome, building glass, the wet road and the lake reflect real scene geometry (trees, buildings, traffic, the player car in wet asphalt), plus one extra bounce off glossy hits. The cars also cast a soft ray-traced sun shadow (two jittered sun-disc samples against the car BVH, multiplied over the shadow-map shadows from the world). Output is ACES-tonemapped with a slight saturation lift, vignette and film grain. macOS OpenGL 4.1 has no hardware ray-tracing API, so this is software ray tracing in the fragment shader; a per-pixel diffuse GI ray was measured and removed because miss rays against the 240k-triangle world BVH cost ~100 fps at 2560×1600.
+
+## Traffic and world realism
+
+- **Stable NPC models:** traffic uses all eight built-in body classes with their
+  own glass, wheels, mirrors and lamps. No distance threshold swaps an NPC into
+  the player coupe. City taxis add yellow paint, checker trim and a roof sign.
+  Ray-traced traffic proxies retain class-specific roof and cabin proportions.
+- **Traffic paths:** city cars continue onto connected roads in the permitted
+  one-way direction, keep headway and brake for the player and wrecks. Lane
+  changes take roughly three seconds, with indicators and clearance checks, and
+  are restricted to roads wide enough for additional lanes. Lane availability is
+  inferred from rendered road width, not a complete signal/lane-rule simulation.
+- **Crowds and beach walks:** walkers maintain spacing and stay out of road
+  ribbons. Azure Pass has a shoreline promenade; city beach walks are generated
+  inside mapped beach polygons, outside roads, water and building collisions.
+  Walkers reverse at path ends rather than teleporting.
+- **Kitbashed map detail:** reusable slatted benches, bins, glazed shelters,
+  street lamps, neon kiosks and beach shade canopies add streetscape detail.
+  These are simulated decorations, not surveyed real-world furniture locations.
+- **Paint and weather:** a metallic tinted basecoat sits below neutral
+  Fresnel clearcoat with a narrow highlight. Wet asphalt has world-anchored
+  puddle masks and rain ripples; traced neon and vehicle reflections appear in
+  the pooled patches instead of making every road a uniform mirror.
+  Enable ray tracing (**L**) for nearby scene/neon reflections.
+- **Golden hour:** **N** cycles daylight, golden hour and night with gradual
+  transitions. The sun descends, shadows lengthen and the sky/direct light warm.
+- **Suspension and crashes:** damped visual suspension adds body roll, brake
+  dive, heave and independent wheel travel. Class-sized oriented collision boxes
+  transfer impulses by vehicle mass, preserve motion along glancing contacts,
+  and produce spin and localized dents. Hit NPCs remain damaged wrecks rather
+  than resetting on the next frame. This is a planar rigid-body approximation,
+  **not a soft-body crash simulator**. **R** repairs/repositions the player and
+  clears wrecks.
+- **Particles:** impacts shed sparks and bouncing metal/glass fragments;
+  off-road driving raises dust, and wet tires throw spray. The new particle
+  system has a 512-particle cap and automatic expiry, alongside existing smoke.
 
 ## Travel
 
