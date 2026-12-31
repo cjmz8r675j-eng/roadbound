@@ -1,7 +1,9 @@
 mod car;
 mod coupe;
+mod custom_car;
 mod engine;
 mod feedback;
+mod garage;
 mod maps;
 mod mesh;
 mod ped;
@@ -10,10 +12,15 @@ mod render;
 mod rig;
 mod sim;
 mod ui;
+mod vehicle;
+mod vr;
+#[cfg(target_os = "macos")]
+mod vr_jpeg;
 mod wheel;
 mod world;
 mod worldcover;
 use engine::Engine;
+use garage::{Garage, Vehicle};
 use glam::*;
 use rig::Transmission;
 use sdl2::{
@@ -32,6 +39,7 @@ enum Menu {
     Pause,
     Wheel,
     Travel,
+    Gps,
 }
 struct Game {
     w: world::World,
@@ -53,17 +61,32 @@ struct Game {
     hud: bool,
     accel_time: f32,
     drag_slider: bool,
+    drag_grip: bool,
+    persist: bool,
     notice: String,
     until: Instant,
     search: String,
     err: &'static str,
     job: Option<maps::Job>,
+    route_job: Option<std::sync::mpsc::Receiver<Result<maps::Route, &'static str>>>,
+    route: Option<maps::Route>,
+    route_line: Vec<Vec2>,
+    guidance: Option<maps::Guidance>,
+    guidance_refresh: Instant,
+    reroute_after: Instant,
+    weather_job: Option<std::sync::mpsc::Receiver<Option<maps::Weather>>>,
+    weather: Option<maps::Weather>,
+    weather_refresh: Instant,
+    weather_override: bool,
     retry: Instant,
     acc: f32,
 }
 impl Game {
     fn new(w: world::World) -> Self {
-        let sim = Sim::new(&w);
+        let garage = Garage::load();
+        let mut sim = Sim::new(&w);
+        sim.grip_scale = garage.grip;
+        sim.vehicle = garage.vehicle;
         let now = Instant::now();
         Self {
             w,
@@ -73,7 +96,7 @@ impl Game {
             rig: rig::Rig::load(),
             menu: Menu::Drive,
             mode: 0,
-            color: 0,
+            color: garage.color,
             night: 0.,
             dusk: false,
             traffic: true,
@@ -85,11 +108,23 @@ impl Game {
             hud: true,
             accel_time: 4.0,
             drag_slider: false,
+            drag_grip: false,
+            persist: true,
             notice: "C  Camera     G  Wheel setup     T  Time trial     M  Travel".into(),
             until: now + Duration::from_secs(7),
             search: String::new(),
             err: "",
             job: None,
+            route_job: None,
+            route: None,
+            route_line: vec![],
+            guidance: None,
+            guidance_refresh: now,
+            reroute_after: now,
+            weather_job: None,
+            weather: None,
+            weather_refresh: now,
+            weather_override: false,
             retry: now,
             acc: 0.,
         }
@@ -103,7 +138,7 @@ impl Game {
         if self.menu == Menu::Pause {
             self.engine_preview = Some(Instant::now());
         }
-        if engine.save().is_none() {
+        if !self.persist || engine.save().is_none() {
             self.toast(&format!(
                 "{} engine   /   Current drive only",
                 engine.label()
@@ -121,6 +156,32 @@ impl Game {
     fn nudge_accel(&mut self, delta: f32) {
         let t = ((self.accel_time.clamp(0.1, 100.) * 10.).log10() / 3.).clamp(0., 1.);
         self.set_accel(t + delta);
+    }
+    fn save_garage(&self) {
+        if !self.persist {
+            return;
+        }
+        let _ = (Garage {
+            vehicle: self.sim.vehicle,
+            grip: self.sim.grip_scale,
+            color: self.color,
+        })
+        .save();
+    }
+    fn select_vehicle(&mut self, vehicle: Vehicle) {
+        self.sim.vehicle = vehicle;
+        self.save_garage();
+        self.toast(vehicle.label());
+    }
+    fn grip_pointer(&mut self, lx: f32, ly: f32, dragging: bool, lw: f32, lh: f32) -> bool {
+        let (gx, gy, gw, gh) = ui::grip_slider_geom(lw, lh);
+        if dragging || lx >= gx - 12. && lx <= gx + gw + 12. && ly >= gy - 8. && ly <= gy + gh + 8.
+        {
+            self.sim.grip_scale = garage::grip_at((lx - gx) / gw);
+            true
+        } else {
+            false
+        }
     }
     fn pointer_logical(&self, x: i32, y: i32, win: (u32, u32), draw: (u32, u32)) -> (f32, f32) {
         let px = x as f32 * draw.0 as f32 / win.0.max(1) as f32;
@@ -141,9 +202,10 @@ impl Game {
     fn set(&mut self, m: Menu) {
         self.engine_preview = None;
         self.drag_slider = false;
+        self.drag_grip = false;
         self.rig.drag = None;
         if self.menu == Menu::Wheel && m != Menu::Wheel {
-            if self.rig.tune.save().is_none() {
+            if !self.persist || self.rig.tune.save().is_none() {
                 self.toast("Settings active for this drive only");
             } else {
                 self.toast("Wheel settings saved    /    Release gas");
@@ -155,7 +217,7 @@ impl Game {
             self.rig.tab(0);
             self.setup = Setup::default();
         }
-        if m == Menu::Travel {
+        if matches!(m, Menu::Travel | Menu::Gps) {
             self.search.clear();
             self.err = "";
         }
@@ -280,13 +342,15 @@ impl Game {
         }
     }
     fn key(&mut self, k: K) -> bool {
-        if self.menu != Menu::Travel && k == K::I {
-            self.rig.set_feedback(false);
+        if !matches!(self.menu, Menu::Travel | Menu::Gps) && k == K::I {
+            let enabled = !self.rig.tune.feedback_enabled;
+            self.rig.set_feedback(enabled);
             let saved = self.rig.tune.save().is_some();
-            self.toast(if saved {
-                "Wheel feedback off"
-            } else {
-                "Wheel feedback off for this drive"
+            self.toast(match (enabled, saved) {
+                (true, true) => "Wheel feedback on   /   Center wheel and release gas",
+                (true, false) => "Wheel feedback on for this drive",
+                (false, true) => "Wheel feedback off",
+                (false, false) => "Wheel feedback off for this drive",
             });
             return true;
         }
@@ -295,6 +359,9 @@ impl Game {
             return true;
         }
         if k == K::Escape {
+            if matches!(self.menu, Menu::Gps | Menu::Travel) {
+                self.route_job = None;
+            }
             self.set(if self.menu == Menu::Drive {
                 Menu::Pause
             } else {
@@ -302,15 +369,35 @@ impl Game {
             });
             return true;
         }
+        if self.menu == Menu::Gps {
+            match k {
+                K::Backspace => {
+                    self.search.pop();
+                }
+                K::Return | K::KpEnter
+                    if self.route_job.is_none() && !self.search.trim().is_empty() =>
+                {
+                    self.start_navigation();
+                }
+                K::Tab => {
+                    self.route_job = None;
+                    self.route = None;
+                    self.guidance = None;
+                    self.route_line.clear();
+                    self.set(Menu::Drive);
+                    self.toast("GPS route cleared");
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.menu == Menu::Travel {
             match k {
                 K::Backspace => {
                     self.search.pop();
                 }
-                K::Return | K::KpEnter if self.job.is_none() && !self.search.trim().is_empty() => {
-                    self.err = "";
-                    self.job = Some(maps::load(self.search.trim().to_string(), None));
-                }
+                K::Num1 | K::N => self.start_navigation(),
+                K::Num2 | K::Return | K::KpEnter => self.start_travel(),
                 K::Tab if self.job.is_none() => {
                     self.job = Some(maps::load(String::new(), None));
                 }
@@ -334,6 +421,13 @@ impl Game {
                 }
             }
             K::M => self.set(Menu::Travel),
+            K::F3 => {
+                if self.w.city {
+                    self.set(Menu::Gps);
+                } else {
+                    self.toast("GPS is available on real-world maps");
+                }
+            }
             K::C => {
                 self.mode = (self.mode + 1) % car::CAMERAS.len();
                 self.set(Menu::Drive);
@@ -341,8 +435,10 @@ impl Game {
             }
             K::V => {
                 self.color = (self.color + 1) % car::COLORS.len();
+                self.save_garage();
                 self.set(Menu::Drive);
             }
+            K::X => self.select_vehicle(self.sim.vehicle.next(1)),
             K::L => {
                 self.rt = !self.rt;
                 self.toast(if self.rt {
@@ -352,6 +448,7 @@ impl Game {
                 });
             }
             K::P => {
+                self.weather_override = true;
                 self.wet = !self.wet;
                 self.toast(if self.wet {
                     "Wet pavement"
@@ -368,7 +465,7 @@ impl Game {
                 self.sim.reset(&self.w, self.sim.car.pos);
                 self.rig.paddle_gate = Gate::Neutral;
                 self.set(Menu::Drive);
-                self.toast("Back on the road");
+                self.toast("Car recovered and repaired");
             }
             K::T if !self.w.city => {
                 self.sim.start_race(&self.w);
@@ -417,10 +514,125 @@ impl Game {
             }
             K::Left | K::A if self.menu == Menu::Pause => self.nudge_accel(-0.02),
             K::Right | K::D if self.menu == Menu::Pause => self.nudge_accel(0.02),
+            K::Minus if self.menu == Menu::Pause => {
+                self.sim.grip_scale =
+                    garage::grip_at(garage::grip_position(self.sim.grip_scale) - 0.02);
+                self.save_garage();
+            }
+            K::Equals if self.menu == Menu::Pause => {
+                self.sim.grip_scale =
+                    garage::grip_at(garage::grip_position(self.sim.grip_scale) + 0.02);
+                self.save_garage();
+            }
             K::Return => self.set(Menu::Drive),
             _ => {}
         }
         true
+    }
+    fn project_route(&mut self) {
+        self.route_line.clear();
+        if let (Some(route), Some(center)) = (&self.route, self.w.center) {
+            self.route_line
+                .extend(route.points.iter().map(|&p| maps::positioned(center, p)));
+        }
+    }
+    fn start_navigation(&mut self) {
+        if self.search.trim().is_empty() || self.route_job.is_some() {
+            return;
+        }
+        let Some(center) = self.w.center else {
+            self.err = "Load a real-world starting location first (Drive there).";
+            return;
+        };
+        self.err = "";
+        self.route_job = Some(maps::route(
+            maps::moved(center, self.sim.car.pos),
+            self.search.trim().to_owned(),
+        ));
+    }
+    fn start_travel(&mut self) {
+        if self.job.is_none() && !self.search.trim().is_empty() {
+            self.route_job = None;
+            self.err = "";
+            self.job = Some(maps::load(self.search.trim().to_owned(), None));
+        }
+    }
+    fn update_guidance(&mut self, now: Instant) {
+        if now < self.guidance_refresh {
+            return;
+        }
+        self.guidance_refresh = now + Duration::from_millis(300);
+        self.guidance = self.route.as_ref().and_then(|route| {
+            self.w
+                .center
+                .and_then(|center| maps::guidance(route, maps::moved(center, self.sim.car.pos)))
+        });
+        if self.menu == Menu::Drive
+            && self.route_job.is_none()
+            && now >= self.reroute_after
+            && self.guidance.as_ref().is_some_and(|g| g.off_route)
+            && let (Some(route), Some(center)) = (&self.route, self.w.center)
+        {
+            self.route_job = Some(maps::route(
+                maps::moved(center, self.sim.car.pos),
+                route.name.clone(),
+            ));
+            self.reroute_after = now + Duration::from_secs(20);
+        }
+    }
+    fn online_updates(&mut self, now: Instant) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(job) = &self.route_job {
+            match job.try_recv() {
+                Ok(Ok(route)) => {
+                    let notice =
+                        format!("GPS: {:.1} km  /  {}", route.distance / 1000., route.name);
+                    self.route = Some(route);
+                    self.route_job = None;
+                    self.project_route();
+                    self.guidance_refresh = Instant::now();
+                    if self.menu != Menu::Drive {
+                        self.set(Menu::Drive);
+                    }
+                    self.toast(&notice);
+                }
+                Ok(Err(e)) => {
+                    self.route_job = None;
+                    self.err = e;
+                    if self.menu == Menu::Drive {
+                        self.toast(e);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.route_job = None;
+                    self.err = "GPS request failed. Try another destination.";
+                    if self.menu == Menu::Drive {
+                        self.toast(self.err);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(job) = &self.weather_job {
+            match job.try_recv() {
+                Ok(weather) => {
+                    self.weather_job = None;
+                    if let Some(weather) = weather {
+                        if !self.weather_override {
+                            self.wet = weather.wet;
+                        }
+                        self.weather = Some(weather);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.weather_job = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        } else if now >= self.weather_refresh
+            && let Some(center) = self.w.center
+        {
+            self.weather_job = Some(maps::weather(center));
+            self.weather_refresh = now + Duration::from_secs(600);
+        }
     }
     fn loader(&mut self, renderer: &mut render::Renderer) {
         if let Some(job) = &self.job {
@@ -439,12 +651,24 @@ impl Game {
                         self.sim.last.pos -= delta;
                         self.sim.road = w.near(self.sim.car.pos).0.road;
                     } else {
+                        let (vehicle, grip) = (self.sim.vehicle, self.sim.grip_scale);
                         self.sim = Sim::new(&w);
+                        self.sim.vehicle = vehicle;
+                        self.sim.grip_scale = grip;
+                        self.sim.accel_time = self.accel_time;
                         self.rig.paddle_gate = Gate::Neutral;
+                        self.route_job = None;
+                        self.route = None;
+                        self.guidance = None;
+                        self.weather_job = None;
+                        self.weather = None;
+                        self.weather_override = false;
+                        self.weather_refresh = Instant::now();
                         self.set(Menu::Drive);
                         self.toast(&format!("Welcome to {}", w.name));
                     }
                     self.w = w;
+                    self.project_route();
                     self.acc = 0.;
                 }
                 Err(e) => {
@@ -468,9 +692,26 @@ impl Game {
     }
 }
 
+fn start_vr(game: &mut Game) -> Option<vr::Bridge> {
+    match vr::Bridge::start() {
+        Ok(bridge) => {
+            let notice = format!("Quest VR ready  /  Open http://127.0.0.1:{}", vr::PORT);
+            eprintln!("{notice}");
+            game.toast(&notice);
+            Some(bridge)
+        }
+        Err(e) => {
+            eprintln!("Quest VR could not start: {e}");
+            game.toast("Quest VR port unavailable");
+            None
+        }
+    }
+}
+
 fn main() -> Result<(), String> {
     let args = std::env::args().collect::<Vec<_>>();
     let smoke = args.iter().any(|s| s == "--smoke");
+    let nav_demo = smoke && args.iter().any(|s| s == "--nav-demo");
     let city = args
         .iter()
         .position(|s| s == "--place")
@@ -515,8 +756,48 @@ fn main() -> Result<(), String> {
     };
     renderer.upload(render::Scene::prepare(&mut w));
     let mut game = Game::new(w);
+    if smoke {
+        game.persist = false;
+        game.sim.vehicle = args
+            .iter()
+            .position(|s| s == "--vehicle")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| {
+                Vehicle::ALL
+                    .into_iter()
+                    .find(|v| v.label().eq_ignore_ascii_case(s))
+                    .or_else(|| {
+                        custom_car::cars()
+                            .iter()
+                            .position(|car| car.id == *s)
+                            .map(Vehicle::Custom)
+                    })
+            })
+            .unwrap_or(Vehicle::Coupe);
+        game.sim.grip_scale = 1.;
+        game.color = 0;
+        if nav_demo && let Some(center) = game.w.center {
+            let end = maps::moved(center, vec2(300., -220.));
+            let query = format!("{:.6}, {:.6}", end.0, end.1);
+            let start = maps::moved(center, game.sim.car.pos);
+            match maps::route(start, query).recv_timeout(Duration::from_secs(20)) {
+                Ok(Ok(route)) => {
+                    eprintln!("Navigation demo: {} turns", route.maneuvers.len());
+                    game.route = Some(route);
+                    game.project_route();
+                }
+                other => eprintln!("Navigation demo unavailable: {:?}", other.err()),
+            }
+        }
+    }
+    let mut vr = if !smoke && args.iter().any(|s| s == "--vr") {
+        start_vr(&mut game)
+    } else {
+        None
+    };
     game.rt = !args.iter().any(|s| s == "--no-rt");
     game.wet = !args.iter().any(|s| s == "--dry");
+    game.weather_override = !game.wet;
     game.hud = !args.iter().any(|s| s == "--no-hud");
     if !smoke && args.iter().any(|s| s == "--wheel") {
         game.set(Menu::Wheel);
@@ -533,8 +814,12 @@ fn main() -> Result<(), String> {
     let mut typing = false;
     let mut was_live = false;
     let mut focused = true;
+    let mut mirror_window = false;
+    let benchmark = smoke && args.iter().any(|s| s == "--benchmark");
+    let mut timings = Vec::with_capacity(177);
     video.text_input().stop();
     'drive: loop {
+        let frame_start = Instant::now();
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f32().min(0.1);
         last = now;
@@ -583,28 +868,54 @@ fn main() -> Result<(), String> {
                     x,
                     y,
                     ..
+                } if game.menu == Menu::Travel => {
+                    let (lx, ly) =
+                        game.pointer_logical(x, y, window.size(), window.drawable_size());
+                    match ui::travel_at(ui.w, ui.h, lx, ly) {
+                        Some(true) => game.start_navigation(),
+                        Some(false) => game.start_travel(),
+                        None => {}
+                    }
+                }
+                Event::MouseButtonDown {
+                    mouse_btn: MouseButton::Left,
+                    x,
+                    y,
+                    ..
                 } if game.menu == Menu::Pause => {
                     let (lx, ly) =
                         game.pointer_logical(x, y, window.size(), window.drawable_size());
                     if let Some(engine) = ui::engine_at(ui.w, ui.h, lx, ly) {
                         game.select_engine(engine);
+                    } else if let Some(step) = ui::vehicle_at(ui.w, ui.h, lx, ly) {
+                        game.select_vehicle(game.sim.vehicle.next(step));
                     } else {
-                        game.drag_slider = game.slider_pointer(lx, ly, false, ui.w, ui.h);
+                        game.drag_grip = game.grip_pointer(lx, ly, false, ui.w, ui.h);
+                        game.drag_slider =
+                            game.drag_grip || game.slider_pointer(lx, ly, false, ui.w, ui.h);
                     }
                 }
                 Event::MouseButtonUp {
                     mouse_btn: MouseButton::Left,
                     ..
                 } => {
+                    if game.drag_grip {
+                        game.save_garage();
+                    }
                     game.drag_slider = false;
+                    game.drag_grip = false;
                     game.rig.drag = None;
                 }
                 Event::MouseMotion { x, y, .. } if game.drag_slider && game.menu == Menu::Pause => {
                     let (lx, ly) =
                         game.pointer_logical(x, y, window.size(), window.drawable_size());
-                    game.slider_pointer(lx, ly, true, ui.w, ui.h);
+                    if game.drag_grip {
+                        game.grip_pointer(lx, ly, true, ui.w, ui.h);
+                    } else {
+                        game.slider_pointer(lx, ly, true, ui.w, ui.h);
+                    }
                 }
-                Event::TextInput { text, .. } if game.menu == Menu::Travel => {
+                Event::TextInput { text, .. } if matches!(game.menu, Menu::Travel | Menu::Gps) => {
                     for c in text.chars().filter(|c| !c.is_control()) {
                         if game.search.len() < 48 {
                             game.search.push(c)
@@ -616,7 +927,13 @@ fn main() -> Result<(), String> {
                     repeat: false,
                     ..
                 } => {
-                    if k == K::F && matches!(game.menu, Menu::Drive | Menu::Pause) {
+                    if k == K::F4 && !smoke && matches!(game.menu, Menu::Drive | Menu::Pause) {
+                        if vr.take().is_some() {
+                            game.toast("Quest VR disconnected");
+                        } else {
+                            vr = start_vr(&mut game);
+                        }
+                    } else if k == K::F && matches!(game.menu, Menu::Drive | Menu::Pause) {
                         let full = window.fullscreen_state() == FullscreenType::Off;
                         let _ = window.set_fullscreen(if full {
                             FullscreenType::Desktop
@@ -630,7 +947,7 @@ fn main() -> Result<(), String> {
                 _ => {}
             }
         }
-        if (game.menu == Menu::Travel) != typing {
+        if matches!(game.menu, Menu::Travel | Menu::Gps) != typing {
             typing = !typing;
             if typing {
                 video.text_input().start()
@@ -639,6 +956,9 @@ fn main() -> Result<(), String> {
             }
         }
         game.loader(&mut renderer);
+        if !smoke {
+            game.online_updates(now);
+        }
         game.wheel.poll();
         let mut input = game
             .wheel
@@ -719,10 +1039,22 @@ fn main() -> Result<(), String> {
                 game.night = 1.;
                 game.dusk = true;
             }
-            if total == 161 {
-                game.menu = Menu::Pause;
+            if total == 132 && !game.w.city {
+                game.sim.car.damage = 0.91;
+                game.sim.car.dents = vec4(0.8, 0.62, 0.98, 0.15);
             }
-            if total == 165 {
+            if (132..=138).contains(&total) && !game.w.city {
+                game.mode = 3;
+            }
+            if total == 161 {
+                if nav_demo {
+                    game.set(Menu::Travel);
+                    game.search = "Brooklyn Bridge, New York".to_owned();
+                } else {
+                    game.menu = Menu::Pause;
+                }
+            }
+            if total == 165 && !nav_demo {
                 game.key(K::G);
                 let saved = game.rig.tune.clone();
                 game.wheel_click(653., 193.);
@@ -732,18 +1064,18 @@ fn main() -> Result<(), String> {
                 game.rig.tune = saved;
                 game.rig.drag = None;
             }
-            if total == 169 {
+            if total == 169 && !nav_demo {
                 game.wheel_click(640., 124.);
                 assert_eq!(game.rig.tab, 1);
             }
-            if total == 171 {
+            if total == 171 && !nav_demo {
                 game.wheel_click(800., 127.);
                 assert_eq!(game.rig.tab, 2);
             }
-            if total == 173 {
+            if total == 173 && !nav_demo {
                 game.wheel_key(K::C);
             }
-            if total == 175 {
+            if total == 175 && !nav_demo {
                 game.wheel_key(K::Escape);
                 game.wheel_click(950., 124.);
                 assert_eq!(game.rig.tab, 3);
@@ -752,13 +1084,13 @@ fn main() -> Result<(), String> {
                 game.wheel_click(710., 242.);
                 assert!(game.rig.tune.five_speed);
             }
-            if total == 176 {
+            if total == 176 && !nav_demo {
                 game.wheel_click(470., 616.);
                 assert!(game.rig.calibrating && game.setup.clutch_only);
             }
         }
         let active = game.menu == Menu::Drive && (focused || smoke);
-        if focused && !smoke && game.menu != Menu::Travel {
+        if focused && !smoke && !matches!(game.menu, Menu::Travel | Menu::Gps) {
             game.rig.connect_feedback(&sdl, &game.wheel, now);
         }
         if active {
@@ -783,6 +1115,7 @@ fn main() -> Result<(), String> {
                 game.toast("Feedback interrupted   /   Center the wheel and lift gas to reconnect");
             }
         }
+        let simulation_end = Instant::now();
         if let Some(dev) = &mut motor {
             let preview = game
                 .engine_preview
@@ -808,7 +1141,7 @@ fn main() -> Result<(), String> {
                     + game.sim.car.burnout * 0.8)
                     .min(1.);
                 a.speed = game.sim.car.speed.abs();
-                a.inside = game.mode == 1;
+                a.inside = game.mode == 1 || vr.as_ref().is_some_and(vr::Bridge::streaming);
             }
         }
         let size = window.drawable_size();
@@ -817,17 +1150,44 @@ fn main() -> Result<(), String> {
             continue;
         }
         let c = game.sim.render_car(game.acc / DT);
+        if renderer.player_vehicle() != game.sim.vehicle {
+            renderer.set_player_vehicle(game.sim.vehicle);
+        }
+        let vr_request = vr.as_mut().and_then(vr::Bridge::frame);
+        let mirror = game.menu == Menu::Drive && vr.as_ref().is_some_and(vr::Bridge::streaming);
+        if mirror != mirror_window {
+            let _ = video.gl_set_swap_interval(if mirror { 0 } else { 1 });
+            mirror_window = mirror;
+        }
+        if mirror && vr_request.is_none() {
+            // The headset requests frames at its own rate. Leave its latest
+            // desktop mirror visible instead of racing it with a third view.
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
         let frame = car::camera(
             &game.w,
             &game.sim,
             c,
-            game.mode,
+            if mirror { 1 } else { game.mode },
             car::COLORS[game.color],
             input.brake > 0.05 || input.hand,
             game.night,
             size,
         );
-        frame.render(&game.w, &game.sim, &mut mesh, &mut fx);
+        game.update_guidance(now);
+        frame.render(
+            &game.w,
+            &game.sim,
+            &mut mesh,
+            &mut fx,
+            &game.route_line,
+            game.guidance.as_ref(),
+        );
+        let geometry_end = Instant::now();
+        if mirror {
+            frame.vr_cabin(&mut mesh);
+        }
         ui.begin(size);
         if game.hud && game.menu != Menu::Wheel {
             ui.hud(
@@ -835,14 +1195,22 @@ fn main() -> Result<(), String> {
                 &game.sim,
                 input,
                 &game.wheel,
-                game.mode,
+                frame.mode,
                 fps,
                 game.rt,
                 game.rig.feedback_badge(),
+                &game.route_line,
+                game.route.as_ref().map(|r| r.name.as_str()),
+                game.guidance.as_ref(),
+                game.weather,
             );
         }
         if game.w.city {
-            ui.credits();
+            ui.credits(
+                game.weather.is_some(),
+                game.w.worldcover,
+                game.route.is_some(),
+            );
         }
         match game.menu {
             Menu::Pause => ui.pause(
@@ -853,16 +1221,70 @@ fn main() -> Result<(), String> {
                 game.wet,
                 game.accel_time,
                 game.engine,
+                game.sim.grip_scale,
+                game.sim.vehicle,
             ),
-            Menu::Travel => ui.travel(&game.search, game.job.is_some(), game.err),
+            Menu::Travel => ui.travel(
+                &game.search,
+                game.job.is_some() || game.route_job.is_some(),
+                game.err,
+                false,
+                game.w.city,
+            ),
+            Menu::Gps => ui.travel(&game.search, game.route_job.is_some(), game.err, true, true),
             Menu::Wheel => ui.settings(&game.setup, &game.wheel, &game.rig),
             Menu::Drive if now < game.until && !smoke && game.hud => ui.toast(&game.notice),
             _ => {}
         }
-        renderer.draw(&frame, &mesh, &fx, &ui, game.rt, game.wet);
+        if !mirror {
+            renderer.draw(&frame, &mesh, &fx, &ui, game.rt, game.wet, game.weather);
+        }
+        if let Some(request) = vr_request {
+            let cockpit;
+            let view = if mirror {
+                &frame
+            } else {
+                cockpit = car::camera(
+                    &game.w,
+                    &game.sim,
+                    c,
+                    1,
+                    frame.paint,
+                    frame.braking,
+                    game.night,
+                    size,
+                );
+                cockpit.render(
+                    &game.w,
+                    &game.sim,
+                    &mut mesh,
+                    &mut fx,
+                    &game.route_line,
+                    game.guidance.as_ref(),
+                );
+                cockpit.vr_cabin(&mut mesh);
+                &cockpit
+            };
+            let views = request.eyes.map(|eye| view.vr_view(eye));
+            match renderer.vr_frame(view, &views, &mesh, &fx, game.wet, game.weather) {
+                Ok(pixels) => {
+                    if mirror {
+                        renderer.vr_mirror(size, &ui);
+                    }
+                    let _ = request.pixels.send(pixels);
+                }
+                Err(e) => {
+                    eprintln!("Quest VR renderer: {e}");
+                    vr = None;
+                    game.toast("Quest VR renderer could not start");
+                }
+            }
+        }
+        let render_end = Instant::now();
         if smoke
+            && !benchmark
             && [
-                12, 46, 62, 74, 84, 107, 130, 159, 163, 168, 170, 172, 174, 175, 176,
+                12, 46, 62, 74, 84, 107, 130, 138, 159, 163, 168, 170, 172, 174, 175, 176,
             ]
             .contains(&total)
         {
@@ -875,7 +1297,7 @@ fn main() -> Result<(), String> {
             );
             if total == 84 && game.rt && !game.w.city {
                 // Use identical geometry, camera, clock and overlay for an A/B capture.
-                renderer.draw(&frame, &mesh, &fx, &ui, false, game.wet);
+                renderer.draw(&frame, &mesh, &fx, &ui, false, game.wet, game.weather);
                 renderer.capture(&frame.view, "work/paired-raster.png");
             }
             eprintln!(
@@ -890,6 +1312,14 @@ fn main() -> Result<(), String> {
             );
         }
         window.gl_swap_window();
+        if benchmark {
+            timings.push([
+                simulation_end.duration_since(frame_start).as_secs_f64() * 1000.,
+                geometry_end.duration_since(simulation_end).as_secs_f64() * 1000.,
+                render_end.duration_since(geometry_end).as_secs_f64() * 1000.,
+                frame_start.elapsed().as_secs_f64() * 1000.,
+            ]);
+        }
         count += 1;
         total += 1;
         if since.elapsed().as_secs_f32() > 0.5 {
@@ -899,6 +1329,32 @@ fn main() -> Result<(), String> {
         }
         if smoke && total >= 177 {
             eprintln!("render test complete {:?}, fps {:.1}", size, fps);
+            if benchmark {
+                for (i, name) in ["simulation", "geometry", "render submission", "total"]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut samples: Vec<_> = timings.iter().skip(20).map(|t| t[i]).collect();
+                    samples.sort_by(f64::total_cmp);
+                    let n = samples.len();
+                    eprintln!(
+                        "benchmark {name}: median {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
+                        samples[n / 2],
+                        samples[n * 95 / 100],
+                        samples[n * 99 / 100]
+                    );
+                    if i == 3 {
+                        eprintln!(
+                            "benchmark: {:.1} average fps, {:.1} 1% low fps, {}x{}, {} frames (first 20 warmup); GPU timing unavailable on this OpenGL path; total includes swap",
+                            1000. / (samples.iter().sum::<f64>() / n as f64),
+                            1000. / samples[n * 99 / 100],
+                            size.0,
+                            size.1,
+                            n
+                        );
+                    }
+                }
+            }
             break;
         }
         if !active && !smoke {

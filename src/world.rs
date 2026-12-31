@@ -25,6 +25,9 @@ pub struct World {
     pub city: bool,
     pub worldcover: bool,
     pub roads: Vec<String>,
+    /// Permitted OSM travel direction along each road path: +1 forward, -1
+    /// backward, 0 for ordinary two-way streets.
+    pub oneway: Vec<i8>,
     pub road_len: Vec<f32>,
     pub seg: Vec<Segment>,
     pub meshes: HashMap<(i32, i32), Mesh>,
@@ -73,6 +76,7 @@ impl World {
             city,
             worldcover: false,
             roads: vec![],
+            oneway: vec![],
             road_len: vec![],
             seg: vec![],
             meshes: HashMap::new(),
@@ -199,6 +203,7 @@ impl World {
     pub fn road(&mut self, name: &str, pts: &[Vec2], width: f32, mark: bool) {
         let id = self.roads.len();
         self.roads.push(name.to_owned());
+        self.oneway.push(0);
         self.road_len.push(0.);
         let mut length = 0.;
         let mut path = vec![];

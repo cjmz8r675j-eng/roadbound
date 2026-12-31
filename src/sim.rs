@@ -1,4 +1,4 @@
-use crate::{mesh::*, wheel::Gate, world::*};
+use crate::{garage::Vehicle, mesh::*, wheel::Gate, world::*};
 use glam::*;
 use std::f32::consts::*;
 pub const DT: f32 = 1. / 120.;
@@ -36,6 +36,7 @@ pub struct Car {
     pub wheelspin: f32,
     gear_index: usize,
     shift: f32,
+    gearbox_drag: f32,
     load: f32,
     pub manual: bool,
     pub neutral: bool,
@@ -74,9 +75,9 @@ impl Car {
         let f = fwd(self.yaw);
         let end = -normal.dot(f);
         let side = -normal.dot(right(f));
-        self.dents = (self.dents + severity * 1.8
-            * vec4(end.max(0.), (-end).max(0.), (-side).max(0.), side.max(0.)))
-            .min(Vec4::ONE);
+        self.dents = (self.dents
+            + severity * 1.8 * vec4(end.max(0.), (-end).max(0.), (-side).max(0.), side.max(0.)))
+        .min(Vec4::ONE);
         self.damage = (self.damage + severity).min(1.);
         self.impact_cooldown = 0.25;
     }
@@ -125,6 +126,9 @@ impl Car {
         (coupled + (890. + self.load * 6550. - coupled) * free).min(7600.)
     }
     fn select_gate(&mut self, gate: Option<Gate>, clutch: f32, five_speed: bool) {
+        let was_manual = self.manual;
+        let previous = self.engaged_gate();
+        let rpm_before = self.rpm();
         self.clutch = clutch;
         let Some(gate) = gate else {
             if self.manual {
@@ -133,6 +137,7 @@ impl Car {
             }
             self.manual = false;
             self.neutral = false;
+            self.gearbox_drag = 0.;
             return;
         };
         if gate == Gate::Reverse && self.speed > 1.25
@@ -149,6 +154,28 @@ impl Car {
         self.manual = true;
         self.five_speed = five_speed;
         self.shift = 0.;
+        if self.neutral {
+            self.gearbox_drag = 0.;
+        } else if was_manual && previous != self.engaged_gate() {
+            let engagement = self.clutch_engagement();
+            self.gearbox_drag = if engagement > 0. && self.speed.abs() > 0.5 {
+                // Forcing the new ratio in while the clutch is coupled
+                // briefly interrupts power and drags against the wheels.
+                let mismatch = ((self.coupled_rpm() - rpm_before).abs() / 3800.).min(1.);
+                (8. + 5. * mismatch) * engagement
+            } else {
+                0.
+            };
+        }
+    }
+    fn engaged_gate(self) -> Gate {
+        if self.neutral {
+            Gate::Neutral
+        } else if self.rev {
+            Gate::Reverse
+        } else {
+            Gate::Forward(self.gear())
+        }
     }
     pub fn pose(self, w: &World) -> Mat4 {
         let d = fwd(self.yaw);
@@ -204,7 +231,12 @@ fn city_npc(w: &World) -> Vec<Npc> {
             } else {
                 rng.range(0., len)
             };
-            let dir = if idx == 0 && j == 0 {
+            // One-way carriageways (including freeway ramps and divided
+            // motorways) only carry traffic in their OSM flow direction.
+            let flow = w.oneway.get(road).copied().unwrap_or(0);
+            let dir = if flow != 0 {
+                flow as f32
+            } else if idx == 0 && j == 0 {
                 1.
             } else if idx == 0 && j < 3 {
                 -1.
@@ -234,6 +266,7 @@ pub struct Sim {
     pub off: bool,
     pub traffic: Vec<Car>,
     pub peds: Vec<crate::ped::Ped>,
+    ped_acc: f32,
     npc: Vec<Npc>,
     /// Live tire smoke and rubber marks left behind by burnouts.
     pub smoke: Vec<Smoke>,
@@ -249,9 +282,14 @@ pub struct Sim {
     pub best: Option<f32>,
     pub race: bool,
     pub wet: bool,
+    pub grip_scale: f32,
+    pub vehicle: Vehicle,
 }
 pub const TOP_SPEED: f32 = 400. / 3.6;
 impl Sim {
+    pub fn ped_remainder(&self) -> f32 {
+        self.ped_acc
+    }
     pub fn new(w: &World) -> Self {
         let c = Car::spawn(w, w.start);
         Self {
@@ -263,6 +301,7 @@ impl Sim {
             road: 0,
             traffic: vec![],
             peds: crate::ped::spawn(w),
+            ped_acc: 0.,
             npc: city_npc(w),
             smoke: vec![],
             skids: vec![],
@@ -276,6 +315,8 @@ impl Sim {
             best: None,
             race: false,
             wet: true,
+            grip_scale: 1.,
+            vehicle: Vehicle::Coupe,
         }
     }
     pub fn reset(&mut self, w: &World, p: Vec2) {
@@ -343,14 +384,22 @@ impl Sim {
                 }
             }
         }
-        for p in &mut self.peds {
-            p.step(DT);
+        // Pedestrian paths cannot interact with the car at this distance.
+        // Run them at 30 Hz; the renderer extrapolates the remainder.
+        self.ped_acc += DT;
+        if self.ped_acc >= DT * 4. - 0.00001 {
+            for p in &mut self.peds {
+                p.step(DT * 4.);
+            }
+            self.ped_acc = 0.;
         }
         self.last = self.car;
         let c = &mut self.car;
         c.impact_cooldown = (c.impact_cooldown - DT).max(0.);
+        c.gearbox_drag = (c.gearbox_drag - 34. * DT).max(0.);
         c.select_gate(i.gate, i.clutch, i.five_speed);
         let engagement = c.clutch_engagement();
+        let shift_drag = c.gearbox_drag * engagement;
         let (seg, near, dist) = w.near(c.pos);
         self.road = seg.road;
         self.off = dist > seg.width * 0.5 + 0.35;
@@ -363,13 +412,13 @@ impl Sim {
         c.turn += (steer - c.turn) * (1. - (-DT * if i.keys { 7.5 } else { 28. }).exp());
         // Traction circle in m/s². Brake force and cornering share the
         // available tire force. The G29 provides the actual rack demand.
-        let grip: f32 = if self.off {
+        let grip: f32 = (if self.off {
             5.5
         } else if self.wet {
             9.42
         } else {
             11.67
-        };
+        }) * self.grip_scale.clamp(0., 1000.);
         // Burnout: throttle and brake held together at low speed spins the rear
         // tires against the brakes. The engine flares in first gear, the car
         // creeps forward slowly and the tires leave smoke and rubber.
@@ -434,7 +483,7 @@ impl Sim {
         let hi = a0.max(1.6);
         let a_target = (a0 + (hi - a0) * blend * blend * (3. - 2. * blend))
             * (1. - 0.30 * (v / TOP_SPEED).powi(2));
-        let engine = if c.neutral {
+        let requested_engine = if c.neutral {
             0.
         } else if c.rev {
             -5.43 * drive_throttle
@@ -451,18 +500,24 @@ impl Sim {
         } else {
             (a_target + road_drag) * drive_throttle
         };
-        // Launch traction is not capped by the cornering grip circle; lateral
-        // grip falls away as longitudinal force is used.
-        let force = if c.rev {
-            engine.abs().min(grip).max(brake)
+        let curvature = (c.turn * 0.58).tan() / 2.65 * self.vehicle.steering();
+        let paved_turn = !self.off && !burning && !i.hand && !c.rev;
+        // Keep the launch slider's straight-line behavior. In a turn,
+        // progressively trim excess drive torque before it uses up steering grip.
+        let engine = if paved_turn {
+            let demand = v * v * curvature.abs();
+            let corner_load = ((demand / grip.max(0.0001) - 0.25) / 0.95).clamp(0., 1.);
+            let blend = corner_load * corner_load * (3. - 2. * corner_load);
+            requested_engine - (requested_engine - grip * 0.83).max(0.) * blend
         } else {
-            engine.abs().max(brake)
+            requested_engine
         };
-        // Braking and cornering share the grip circle; launch thrust only
-        // lightly trims lateral grip so hard acceleration still turns in. A
-        // burnout leaves the rear tires sliding, so sideways grip drops too.
+        // Reserve lateral grip under power. Braking and intentional slides
+        // still use the original tire budget.
         let lat_use = if c.rev {
-            force
+            engine.abs().min(grip).max(brake)
+        } else if paved_turn {
+            brake + (0.4 * engine.max(0.)).min(grip * 0.35)
         } else {
             brake + 0.75 * engine.max(0.)
         }
@@ -470,23 +525,31 @@ impl Sim {
         let lateral = if burning {
             grip * 0.6
         } else {
-            let corner_grip = if self.off || i.hand { 1. } else if self.wet { 1.34 } else { 1.42 };
+            let corner_grip = if self.off || i.hand {
+                1.
+            } else if self.wet {
+                1.34
+            } else {
+                1.42
+            };
             (grip * grip - lat_use * lat_use * 0.81).max(0.).sqrt() * corner_grip
         };
         let old = c.speed;
-        let engine = if c.rev {
+        let engine = if c.rev || self.grip_scale < 1. {
             engine.clamp(-grip, grip)
         } else {
             engine
         };
         let power = 1. - 0.85 * c.damage.powf(1.45);
         let damage_drag = 0.002 * c.damage.powi(3) * v * v;
-        c.speed += (engine * power - slope) * DT;
-        c.speed = c.speed.signum() * (c.speed.abs() - (rolling + brake + damage_drag) * DT).max(0.);
+        let torque = engine * power * (1. - (shift_drag / 5.).min(1.));
+        c.speed += (torque - slope) * DT;
+        c.speed = c.speed.signum()
+            * (c.speed.abs() - (rolling + brake + damage_drag + shift_drag) * DT).max(0.);
         c.speed = c.speed.clamp(-11., TOP_SPEED);
         // Steering response uses the lateral grip left after longitudinal use.
-        let demand = c.speed * (c.turn * 0.58).tan() / 2.65;
-        let limit = (lateral / v.max(1.)).min(1.91);
+        let demand = c.speed * curvature;
+        let limit = (lateral / v.max(1.)).min(1.91 * self.grip_scale.max(1.).sqrt());
         let target = demand.clamp(-limit, limit) * if i.hand { 1.48 } else { 1. };
         let response = if i.hand { 7. } else { 17. };
         c.rate += (target - c.rate) * (1. - (-DT * response).exp());
@@ -496,9 +559,13 @@ impl Sim {
             c.burnout * (0.085 * (self.clock * 6.9).sin() + 0.06 * c.turn)
         } else if i.hand {
             -c.turn * 0.35
+        } else if self.off {
+            -0.002 * (demand - target) * v
         } else {
-            let slide = if self.off { 0.002 } else { 0.00085 };
-            -slide * (demand - target) * v
+            // Extra steering past the tire limit should feel like understeer,
+            // not push the whole car sideways at a large angle.
+            let excess = (demand - target) * v;
+            -0.00075 * excess / (1. + excess.abs() / 85.)
         };
         c.slip += (slip.clamp(-0.38, 0.38) - c.slip) * (1. - (-DT * 6.).exp());
         c.lean += ((c.rate * c.speed * 0.0039).clamp(-0.061, 0.061) - c.lean) * DT * 7.;
@@ -564,8 +631,8 @@ impl Sim {
                     age: 0.,
                     life: 1.35 + 1.15 * u(40),
                     size: 0.34 + 0.26 * u(48),
-                        seed: u(8) * 53.7 + u(16) * 11.3,
-                        engine: false,
+                    seed: u(8) * 53.7 + u(16) * 11.3,
+                    engine: false,
                 });
             }
             let clock = self.clock;
@@ -573,12 +640,19 @@ impl Sim {
         } else if !self.smoke.is_empty() {
             self.smoke_acc = 0.;
         }
-        if c.damage > 0.68 && (self.clock * 18.).floor() != ((self.clock - DT) * 18.).floor() && self.smoke.len() < 320 {
+        if c.damage > 0.68
+            && (self.clock * 18.).floor() != ((self.clock - DT) * 18.).floor()
+            && self.smoke.len() < 320
+        {
             let at = c.pos + f * 1.45;
             self.smoke.push(Smoke {
                 pos: w.surface(at) + Vec3::Y * 0.76,
                 vel: xyz(f * c.speed * 0.23 + r * (self.clock * 8.).sin() * 0.55, 0.8),
-                age: 0., life: 2.6, size: 0.42, seed: self.clock % 60., engine: true,
+                age: 0.,
+                life: 2.6,
+                size: 0.42,
+                seed: self.clock % 60.,
+                engine: true,
             });
         }
         if !self.smoke.is_empty() {
@@ -598,12 +672,16 @@ impl Sim {
         let clock = self.clock;
         self.skids
             .retain(|s| clock - s.born < 55. && flat(s.a).distance_squared(c.pos) < 420. * 420.);
-        if let Some((position, normal)) = w.wall_contact(c.pos) {
-            let closing = -(fwd(c.yaw) * c.speed).dot(normal);
-            c.impact(normal, closing);
-            c.pos = position;
-            if closing > 0. {
-                c.speed *= -0.13;
+        if w.city {
+            for offset in [f * 1.12, -f * 1.12, Vec2::ZERO] {
+                if let Some((position, normal)) = w.wall_contact(c.pos + offset) {
+                    let closing = -(f * c.speed).dot(normal);
+                    c.impact(normal, closing);
+                    c.pos = position - offset;
+                    if closing > 0. {
+                        c.speed *= -0.13;
+                    }
+                }
             }
         }
         if self.off {
@@ -643,7 +721,11 @@ impl Sim {
                 if water {
                     c.impact(-fwd(c.yaw), c.speed.abs().max(7.));
                 }
-                *c = Car { damage: c.damage, dents: c.dents, ..Car::spawn(w, near) };
+                *c = Car {
+                    damage: c.damage,
+                    dents: c.dents,
+                    ..Car::spawn(w, near)
+                };
                 self.last = *c;
                 self.camera = c.yaw;
             } else {
@@ -677,6 +759,173 @@ mod tests {
         let mut w = World::new("Test", true);
         w.road("Street", &[vec2(0., 500.), vec2(0., -500.)], 10., true);
         w
+    }
+    #[test]
+    fn crashes_accumulate_and_recovery_repairs_the_car() {
+        let mut w = straight();
+        w.building_walls(&[vec2(-4., -6.), vec2(-4., -3.), vec2(4., -3.), vec2(4., -6.)]);
+        let mut sim = Sim::new(&w);
+        let start = sim.car.pos;
+        for _ in 0..4 {
+            sim.car.pos = start;
+            sim.car.speed = 15.;
+            for _ in 0..55 {
+                sim.step(&w, Input::default(), false);
+            }
+        }
+        assert!(sim.car.damage > 0.85 && sim.car.dents.x > 0.85);
+        sim.car.pos = start;
+        sim.car.speed = 0.;
+        let gas = Input {
+            gas: 1.,
+            ..Input::default()
+        };
+        sim.step(&w, gas, false);
+        let damaged_speed = sim.car.speed;
+        sim.reset(&w, Vec2::ZERO);
+        assert_eq!(sim.car.damage, 0.);
+        assert_eq!(sim.car.dents, Vec4::ZERO);
+        sim.step(&w, gas, false);
+        assert!(sim.car.speed > damaged_speed * 2.);
+    }
+    #[test]
+    fn grip_slider_reaches_no_traction_and_extreme_cornering() {
+        let w = straight();
+        let run = |scale: f32| {
+            let mut sim = Sim::new(&w);
+            sim.grip_scale = scale;
+            sim.car.speed = 22.;
+            for _ in 0..30 {
+                sim.step(
+                    &w,
+                    Input {
+                        steer: 0.6,
+                        gas: 1.,
+                        ..Input::default()
+                    },
+                    false,
+                );
+            }
+            sim.car
+        };
+        let ice = run(0.);
+        let stock = run(1.);
+        let extreme = run(1000.);
+        assert!(ice.speed < 22. && ice.rate.abs() < 0.001);
+        assert!(stock.rate.abs() > 0.05);
+        assert!(extreme.rate.abs() > stock.rate.abs() * 1.5);
+        assert!(extreme.pos.is_finite() && extreme.speed.is_finite());
+    }
+    #[test]
+    fn clutchless_manual_shifts_brake_once_without_affecting_automatic() {
+        let w = straight();
+        let first = Input {
+            gate: Some(Gate::Forward(1)),
+            five_speed: true,
+            ..Input::default()
+        };
+        let setup = || {
+            let mut drive = Sim::new(&w);
+            drive.car.speed = 20.;
+            drive.step(&w, first, false);
+            drive
+        };
+        let mut no_clutch = setup();
+        let mut with_clutch = setup();
+        no_clutch.step(
+            &w,
+            Input {
+                gate: Some(Gate::Forward(2)),
+                ..first
+            },
+            false,
+        );
+        with_clutch.step(
+            &w,
+            Input {
+                gate: Some(Gate::Forward(2)),
+                clutch: 1.,
+                ..first
+            },
+            false,
+        );
+        assert!(no_clutch.car.gearbox_drag > 0.);
+        assert_eq!(with_clutch.car.gearbox_drag, 0.);
+        assert!(no_clutch.car.speed < with_clutch.car.speed - 0.03);
+        let previous = no_clutch.car.gearbox_drag;
+        no_clutch.step(
+            &w,
+            Input {
+                gate: Some(Gate::Forward(2)),
+                ..first
+            },
+            false,
+        );
+        assert!(no_clutch.car.gearbox_drag < previous);
+        no_clutch.step(
+            &w,
+            Input {
+                gate: Some(Gate::Neutral),
+                ..first
+            },
+            false,
+        );
+        assert_eq!(no_clutch.car.gearbox_drag, 0.);
+        no_clutch.step(&w, Input::default(), false);
+        assert_eq!(no_clutch.car.gearbox_drag, 0.);
+    }
+    #[test]
+    fn road_grip_is_stronger_on_dry_pavement() {
+        let w = straight();
+        let turn_rate = |wet: bool| {
+            let mut sim = Sim::new(&w);
+            sim.wet = wet;
+            sim.car.speed = 22.;
+            sim.car.turn = 0.3;
+            for _ in 0..14 {
+                sim.step(
+                    &w,
+                    Input {
+                        steer: 0.3,
+                        ..Input::default()
+                    },
+                    false,
+                );
+            }
+            sim.car.rate
+        };
+        assert!(turn_rate(true) > 0.49);
+        assert!(turn_rate(false) > turn_rate(true) + 0.08);
+    }
+    #[test]
+    fn full_throttle_at_full_lock_keeps_cornering_on_wet_pavement() {
+        let w = straight();
+        let run = |gas, steer| {
+            let mut s = Sim::new(&w);
+            s.accel_time = 0.1;
+            s.car.speed = 22.;
+            s.car.turn = steer;
+            for _ in 0..16 {
+                s.step(
+                    &w,
+                    Input {
+                        steer,
+                        gas,
+                        ..Input::default()
+                    },
+                    false,
+                );
+                assert!(!s.off);
+            }
+            s.car
+        };
+        let coast = run(0., 1.);
+        let powered = run(1., 1.);
+        let straight = run(1., 0.);
+        assert!(powered.speed > 22.4 && powered.speed < 24.);
+        assert!(powered.rate > coast.rate * 0.85);
+        assert!(powered.slip.abs() < 0.065);
+        assert!(straight.speed > powered.speed + 10.);
     }
     #[test]
     fn g29_clutch_cuts_drive_in_automatic_and_manual() {
@@ -926,5 +1175,25 @@ mod tests {
             s.target - 1
         );
         assert!(worst < 5.4 && s.finished.is_some());
+    }
+    #[test]
+    fn city_traffic_follows_oneway_flow_and_keeps_right() {
+        for flow in [1i8, -1] {
+            let mut w = straight();
+            w.oneway[0] = flow;
+            let mut sim = Sim::new(&w);
+            for _ in 0..8 {
+                sim.step(&w, Input::default(), true);
+            }
+            assert!(sim.traffic.len() >= 4);
+            for c in &sim.traffic {
+                let v = fwd(c.yaw);
+                let (seg, q, _) = w.near(c.pos);
+                let d = seg.dir();
+                assert!(v.dot(d) * flow as f32 > 0.95, "wrong-way city traffic");
+                let lane = (c.pos - q).dot(right(v));
+                assert!(lane > 0.9 && lane < seg.width * 0.5, "traffic off its lane");
+            }
+        }
     }
 }

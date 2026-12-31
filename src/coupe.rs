@@ -550,7 +550,9 @@ pub fn deform(vertices: &mut [Vertex], pose: Mat4, dents: Vec4) {
         let mark = lengthwise.max(sideways);
         if mark > 0.25 {
             let n = local.transform_vector3(Vec3::from_array(v.normal));
-            v.normal = pose.transform_vector3((n + vec3(0.32, -0.18, 0.35) * (mark * crease)).normalize_or(n)).to_array();
+            v.normal = pose
+                .transform_vector3((n + vec3(0.32, -0.18, 0.35) * (mark * crease)).normalize_or(n))
+                .to_array();
             if v.kind == PAINT && crease > 1.25 - mark * 1.9 {
                 v.color = col(if crease > 0.70 { 0x6b6864 } else { 0x292b2d }).to_array();
                 v.kind = 0.;

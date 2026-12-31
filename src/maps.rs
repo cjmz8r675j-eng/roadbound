@@ -4,6 +4,7 @@ use glam::*;
 use prost::Message;
 use serde_json::Value as Json;
 use std::{
+    collections::HashMap,
     fs,
     io::Read,
     path::PathBuf,
@@ -64,6 +65,61 @@ impl Layer {
         })
     }
 }
+struct StreetName {
+    a: Vec2,
+    b: Vec2,
+    text: String,
+}
+// OpenMapTiles keeps labels in `transportation_name`, separately from the
+// unlabelled `transportation` geometry. Match by proximity AND direction;
+// choosing the nearest name alone labels parallel avenues incorrectly.
+fn apply_street_names(w: &mut World, labels: &[StreetName]) {
+    const CELL: f32 = 48.;
+    let mut index: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, label) in labels.iter().enumerate() {
+        let lo = label.a.min(label.b) - Vec2::splat(12.);
+        let hi = label.a.max(label.b) + Vec2::splat(12.);
+        for y in (lo.y / CELL).floor() as i32..=(hi.y / CELL).floor() as i32 {
+            for x in (lo.x / CELL).floor() as i32..=(hi.x / CELL).floor() as i32 {
+                index.entry((x, y)).or_default().push(i);
+            }
+        }
+    }
+    // Each named road can span multiple vector-tile fragments. Vote by length
+    // so a short crossing label cannot rename a whole road.
+    let mut votes: HashMap<usize, HashMap<&str, f32>> = HashMap::new();
+    for s in &w.seg {
+        let p = (s.a + s.b) * 0.5;
+        let cell = ((p.x / CELL).floor() as i32, (p.y / CELL).floor() as i32);
+        let Some(near) = index.get(&cell) else {
+            continue;
+        };
+        let mut best = None;
+        let mut distance = (s.width * 0.7).clamp(4., 11.);
+        for &i in near {
+            let label = &labels[i];
+            let d = label.b - label.a;
+            let length = d.length();
+            if length < 1. || (d / length).dot(s.dir()).abs() < 0.82 {
+                continue;
+            }
+            let q = label.a + d * ((p - label.a).dot(d) / d.length_squared()).clamp(0., 1.);
+            let gap = p.distance(q);
+            if gap < distance {
+                distance = gap;
+                best = Some(label.text.as_str());
+            }
+        }
+        if let Some(name) = best {
+            *votes.entry(s.road).or_default().entry(name).or_default() += s.len;
+        }
+    }
+    for (road, choices) in votes {
+        if let Some((name, _)) = choices.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+            w.roads[road] = name.to_owned();
+        }
+    }
+}
 const COUNT: f64 = 16384.;
 const ERR: &str = "Map service unavailable. Retry or press Tab for offline.";
 type Res<T> = Result<T, &'static str>;
@@ -73,19 +129,19 @@ fn get(url: &str) -> Res<Vec<u8>> {
 pub(crate) fn get_range(url: &str, range: Option<&str>) -> Res<Vec<u8>> {
     let mut curl = Command::new("/usr/bin/curl");
     curl.args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--compressed",
-            "--max-filesize",
-            "8388608",
-            "--connect-timeout",
-            "4",
-            "--max-time",
-            "10",
-            "--user-agent",
-            "Roadbound3D/0.3 (Mac driving game)",
-        ]);
+        "-q",
+        "--fail",
+        "--silent",
+        "--compressed",
+        "--max-filesize",
+        "8388608",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "10",
+        "--user-agent",
+        "Roadbound3D/0.3 (Mac driving game)",
+    ]);
     if let Some(range) = range {
         curl.args(["--range", range]);
     }
@@ -358,6 +414,19 @@ fn inside(point: Vec2, ps: &[Vec2]) -> bool {
         }
     }
     hit
+}
+fn inside_poly(point: Vec2, ps: &[Vec2], holes: &[usize]) -> bool {
+    let outer = holes.first().copied().unwrap_or(ps.len());
+    if !inside(point, &ps[..outer]) {
+        return false;
+    }
+    for (i, &start) in holes.iter().enumerate() {
+        let end = holes.get(i + 1).copied().unwrap_or(ps.len());
+        if inside(point, &ps[start..end]) {
+            return false;
+        }
+    }
+    true
 }
 fn building(w: &mut World, ps: &[Vec2], h: f32, base: f32, c: u32, rng: &mut Rng) {
     let n = ps.len();
@@ -667,14 +736,16 @@ fn elevation(lat: f64, lon: f64) -> Option<(Vec<f32>, usize, f32, f32)> {
     let (cx, cy) = (fx * 256., fy * 256.);
     let ppm = 256. / width_m; // pixels per metre
     let step = (width_m / 256.) as f32;
-    let n = (1900. / step as f64).ceil() as usize + 1;
+    let n = (1900. / step as f64).round() as usize + 1;
     if !(80..=600).contains(&n) {
         return None;
     }
-    let tx0 = ((cx - 950. * ppm) / 256.).floor() as i32;
-    let tx1 = ((cx + 950. * ppm) / 256.).floor() as i32;
-    let ty0 = ((cy - 950. * ppm) / 256.).floor() as i32;
-    let ty1 = ((cy + 950. * ppm) / 256.).floor() as i32;
+    let half = step as f64 * (n - 1) as f64 * 0.5;
+    let radius = half * ppm + 0.01;
+    let tx0 = ((cx - radius) / 256.).floor() as i32;
+    let tx1 = ((cx + radius) / 256.).floor() as i32;
+    let ty0 = ((cy - radius) / 256.).floor() as i32;
+    let ty1 = ((cy + radius) / 256.).floor() as i32;
     if ty0 < 0 || ty1 >= nt as i32 {
         return None;
     }
@@ -726,8 +797,8 @@ fn elevation(lat: f64, lon: f64) -> Option<(Vec<f32>, usize, f32, f32)> {
     let mut grid = vec![0f32; n * n];
     for iy in 0..n {
         for ix in 0..n {
-            let dx = -950. + ix as f64 * step as f64;
-            let dy = -950. + iy as f64 * step as f64;
+            let dx = -half + ix as f64 * step as f64;
+            let dy = -half + iy as f64 * step as f64;
             grid[iy * n + ix] = px(cx + dx * ppm, cy + dy * ppm);
         }
     }
@@ -759,9 +830,9 @@ fn elevation(lat: f64, lon: f64) -> Option<(Vec<f32>, usize, f32, f32)> {
     }
     let centre = sample_grid(&grid, n, step, Vec2::ZERO);
     for v in &mut grid {
-        *v = ((*v - centre) * 0.8).clamp(-28., 58.);
+        *v -= centre;
     }
-    Some((grid, n, step, (-centre * 0.8).clamp(-60., 3.)))
+    Some((grid, n, step, -centre))
 }
 pub fn moved((lat, lon): (f64, f64), shift: Vec2) -> (f64, f64) {
     let metres = 111319.49079;
@@ -780,12 +851,249 @@ pub fn positioned((lat, lon): (f64, f64), (to_lat, to_lon): (f64, f64)) -> Vec2 
         ((lat.to_radians().tan().asinh() - to_lat.to_radians().tan().asinh()) * scale) as f32,
     )
 }
+pub struct Route {
+    pub name: String,
+    pub distance: f64,
+    pub duration: f64,
+    pub points: Vec<(f64, f64)>,
+    pub maneuvers: Vec<Maneuver>,
+}
+pub struct Maneuver {
+    pub position: (f64, f64),
+    pub text: String,
+    pub direction: Turn,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Left,
+    Right,
+    Ahead,
+    Arrive,
+}
+pub struct Guidance {
+    pub instruction: String,
+    pub metres_to_turn: f32,
+    pub metres_left: f32,
+    pub eta_minutes: u32,
+    pub off_route: bool,
+    pub arrived: bool,
+    pub direction: Turn,
+}
+fn turn(step: &Json) -> Turn {
+    if step["maneuver"]["type"] == "arrive" {
+        Turn::Arrive
+    } else {
+        match step["maneuver"]["modifier"].as_str().unwrap_or("") {
+            "left" | "slight left" | "sharp left" => Turn::Left,
+            "right" | "slight right" | "sharp right" => Turn::Right,
+            _ => Turn::Ahead,
+        }
+    }
+}
+fn maneuver_text(step: &Json) -> String {
+    let action = &step["maneuver"];
+    let name = step["name"].as_str().unwrap_or("").trim();
+    let road = if name.is_empty() { "the road" } else { name };
+    match action["type"].as_str().unwrap_or("") {
+        "depart" => format!("Head onto {road}"),
+        "arrive" => "You have arrived".to_owned(),
+        "roundabout" | "rotary" => format!("Take the roundabout onto {road}"),
+        "merge" => format!("Merge onto {road}"),
+        "on ramp" => format!("Take the ramp onto {road}"),
+        "off ramp" => format!("Exit onto {road}"),
+        "fork" => format!(
+            "Keep {} onto {road}",
+            action["modifier"].as_str().unwrap_or("ahead")
+        ),
+        "continue" | "new name" => format!("Continue onto {road}"),
+        _ => match action["modifier"].as_str().unwrap_or("") {
+            "left" | "slight left" | "sharp left" => format!("Turn left onto {road}"),
+            "right" | "slight right" | "sharp right" => format!("Turn right onto {road}"),
+            "uturn" => format!("Make a U-turn onto {road}"),
+            _ => format!("Continue onto {road}"),
+        },
+    }
+}
+fn parse_route(json: &Json, name: String) -> Res<Route> {
+    let r = &json["routes"][0];
+    let distance = r["distance"]
+        .as_f64()
+        .ok_or("No driving route to that destination.")?;
+    let duration = r["duration"].as_f64().unwrap_or(distance / 10.);
+    let points: Vec<_> = r["geometry"]["coordinates"]
+        .as_array()
+        .ok_or("No route geometry returned.")?
+        .iter()
+        .filter_map(|p| Some((p[1].as_f64()?, p[0].as_f64()?)))
+        .filter(|(lat, lon)| lat.abs() <= 84. && lon.abs() <= 180.)
+        .collect();
+    if points.len() < 2 {
+        return Err("Destination is already here or has no road access.");
+    }
+    let maneuvers = r["legs"][0]["steps"]
+        .as_array()
+        .map(|steps| {
+            steps
+                .iter()
+                .filter_map(|step| {
+                    let coord = step["maneuver"]["location"].as_array()?;
+                    Some(Maneuver {
+                        position: (coord.get(1)?.as_f64()?, coord.first()?.as_f64()?),
+                        text: maneuver_text(step),
+                        direction: turn(step),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Route {
+        name,
+        distance,
+        duration,
+        points,
+        maneuvers,
+    })
+}
+/// Snap the car and each turn to route distance, not direct-line distance.
+/// Forward matching avoids returning to an earlier maneuver on looped roads.
+pub fn guidance(route: &Route, here: (f64, f64)) -> Option<Guidance> {
+    let origin = route.points[0];
+    let here = positioned(origin, here);
+    let mut length = 0.;
+    let mut best = (f32::MAX, 0.);
+    let mut maneuvers = Vec::with_capacity(route.maneuvers.len());
+    let mut next = 0;
+    for points in route.points.windows(2) {
+        let a = positioned(origin, points[0]);
+        let b = positioned(origin, points[1]);
+        let d = b - a;
+        let len = d.length();
+        if len < 0.001 {
+            continue;
+        }
+        let t = ((here - a).dot(d) / d.length_squared()).clamp(0., 1.);
+        let gap = here.distance(a + d * t);
+        if gap < best.0 {
+            best = (gap, length + len * t);
+        }
+        while next < route.maneuvers.len() {
+            let p = positioned(origin, route.maneuvers[next].position);
+            let along = ((p - a).dot(d) / d.length_squared()).clamp(0., 1.);
+            if p.distance(a + d * along) > 3. {
+                break;
+            }
+            maneuvers.push(length + len * along);
+            next += 1;
+        }
+        length += len;
+    }
+    let remaining = (length - best.1).max(0.);
+    let arrived = remaining < 18. && best.0 < 35.;
+    let next = maneuvers
+        .iter()
+        .enumerate()
+        .find(|(i, m)| *i > 0 && **m > best.1 + 6.);
+    let (instruction, to_turn, direction) = if arrived {
+        ("You have arrived".to_owned(), 0., Turn::Arrive)
+    } else if let Some((i, &m)) = next {
+        (
+            route.maneuvers[i].text.clone(),
+            (m - best.1).max(0.),
+            route.maneuvers[i].direction,
+        )
+    } else {
+        (
+            format!("Follow route to {}", route.name),
+            remaining,
+            Turn::Ahead,
+        )
+    };
+    Some(Guidance {
+        instruction: if best.0 > 40. {
+            "Return to the highlighted route".to_owned()
+        } else {
+            instruction
+        },
+        metres_to_turn: to_turn,
+        metres_left: remaining,
+        eta_minutes: ((route.duration * (remaining as f64 / route.distance.max(1.))) / 60.).ceil()
+            as u32,
+        off_route: best.0 > 40.,
+        arrived,
+        direction,
+    })
+}
+pub fn route(start: (f64, f64), name: String) -> mpsc::Receiver<Res<Route>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let (lat, lon) = lookup(&name)?;
+            let (from_lat, from_lon) = start;
+            let from_lon = (from_lon + 180.).rem_euclid(360.) - 180.;
+            let url = format!(
+                "https://routing.openstreetmap.de/routed-car/route/v1/driving/{from_lon:.6},{from_lat:.6};{lon:.6},{lat:.6}?overview=full&geometries=geojson&steps=true"
+            );
+            let bytes = get(&url).map_err(|_| "OSRM could not load a driving route.")?;
+            let json: Json =
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid OSRM response.")?;
+            parse_route(&json, name)
+        })();
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+#[derive(Clone, Copy)]
+pub struct Weather {
+    pub temperature: f64,
+    pub clouds: f32,
+    pub wet: bool,
+    pub rain: f32,
+    pub description: &'static str,
+}
+pub fn weather((lat, lon): (f64, f64)) -> mpsc::Receiver<Option<Weather>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let lon = (lon + 180.).rem_euclid(360.) - 180.;
+            let url = format!(
+                "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,precipitation,weather_code,cloud_cover"
+            );
+            let json: Json = serde_json::from_slice(&get(&url).ok()?).ok()?;
+            let current = &json["current"];
+            let code = current["weather_code"].as_u64()?;
+            let precipitation = current["precipitation"].as_f64()?;
+            let description = match code {
+                0 => "Clear",
+                1..=3 => "Cloudy",
+                45 | 48 => "Fog",
+                51..=57 => "Drizzle",
+                61..=67 | 80..=82 => "Rain",
+                71..=77 | 85 | 86 => "Snow",
+                95..=99 => "Thunderstorm",
+                _ => "Weather",
+            };
+            Some(Weather {
+                temperature: current["temperature_2m"].as_f64()?,
+                clouds: (current["cloud_cover"].as_f64()? * 0.01).clamp(0., 1.) as f32,
+                wet: precipitation > 0. || code >= 51,
+                rain: if matches!(code, 51..=67 | 80..=82 | 95..=99) {
+                    (0.16 + precipitation as f32 * 0.19).min(1.)
+                } else {
+                    0.
+                },
+                description,
+            })
+        })();
+        let _ = tx.send(result);
+    });
+    rx
+}
 pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     let (lat, lon) = if let Some(p) = at { p } else { lookup(q)? };
     let mut w = World::new(q, true);
     w.center = Some((lat, lon));
-    let cover = crate::worldcover::Cover::load((lat, lon));
-    w.worldcover = !cover.is_empty();
+    let cover_job = std::thread::spawn(move || crate::worldcover::Cover::load((lat, lon)));
     if let Some((g, nn, step, sea)) = elevation(lat, lon) {
         w.elev_n = nn;
         w.elev_step = step;
@@ -800,6 +1108,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     let url = source()?;
     let mut buildings: Vec<(Vec<Vec2>, f32, u32)> = vec![];
     let mut water: Vec<(Vec<Vec2>, Vec<usize>)> = vec![];
+    let mut names = Vec::<StreetName>::new();
     // (points with hole starts, colour, layer height offset)
     let mut lands: Vec<(Vec<Vec2>, Vec<usize>, u32, f32)> = vec![];
     let half = 880. / width;
@@ -818,7 +1127,13 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
             for l in &tile.layers {
                 if !matches!(
                     l.name.as_str(),
-                    "transportation" | "water" | "building" | "landuse" | "landcover" | "park"
+                    "transportation"
+                        | "transportation_name"
+                        | "water"
+                        | "building"
+                        | "landuse"
+                        | "landcover"
+                        | "park"
                 ) {
                     continue;
                 }
@@ -833,7 +1148,36 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                         "service" => 5.8,
                         _ => 0.,
                     };
-                    if l.name == "transportation" && (f.kind != 2 || width == 0.) {
+                    if l.name == "transportation"
+                        && (f.kind != 2
+                            || width == 0.
+                            // We cannot render or drive underground yet. A
+                            // tunnel drawn on the hillside is a false street
+                            // and makes geocoded locations look unrelated.
+                            || l.get(f, "brunnel").is_some_and(|v| v.s == "tunnel"))
+                    {
+                        continue;
+                    }
+                    if l.name == "transportation_name" {
+                        if f.kind == 2
+                            && let Some(name) = l.get(f, "name").map(|v| v.s.trim())
+                            && !name.is_empty()
+                        {
+                            for path in lines(&f.geometry, origin, scale) {
+                                for pair in path.windows(2) {
+                                    if pair[0].distance_squared(pair[1]) > 1.
+                                        && pair[0].min(pair[1]).max_element() < 1100.
+                                        && pair[0].max(pair[1]).min_element() > -1100.
+                                    {
+                                        names.push(StreetName {
+                                            a: pair[0],
+                                            b: pair[1],
+                                            text: name.to_owned(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                     let mut land_started = false;
@@ -866,6 +1210,15 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                                     width,
                                     width > 8.,
                                 );
+                                // OpenMapTiles encodes direction as signed
+                                // `oneway` relative to the digitized line.
+                                let flow = l.get(f, "oneway").map_or(0, |v| {
+                                    let n = if v.z != 0 { v.z } else { v.i };
+                                    n.signum() as i8
+                                });
+                                if let Some(last) = w.oneway.last_mut() {
+                                    *last = flow;
+                                }
                             }
                             "building"
                                 if pts.len() >= 3
@@ -952,6 +1305,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     if w.seg.is_empty() {
         return Err("No drivable streets nearby. Try another spot.");
     }
+    apply_street_names(&mut w, &names);
     // Look for a road that continues ahead of the car. A geocoder can
     // return a civic plaza right by the closed end of a service driveway.
     let mut candidates = w
@@ -1058,18 +1412,48 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
             }
         })
         .collect();
+    let cover = cover_job.join().unwrap_or_default();
+    w.worldcover = !cover.is_empty();
+    // Land-use colours are rasterised into the terrain grid instead of drawn
+    // as separate draped polygons. Coarse earcut sheets could bridge over a
+    // road on slopes and leave grass, park or farmland patches on asphalt.
+    let (half, cell, far) = (950f32, 15f32, 4500f32);
+    let cnt = (2. * half / cell).round() as usize;
+    let mut land_cells = vec![0u32; cnt * cnt];
+    if elev_clone.is_some() {
+        for (ps, holes, colour, _) in &lands {
+            let (lo, hi) = ps
+                .iter()
+                .fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |a, p| {
+                    (a.0.min(*p), a.1.max(*p))
+                });
+            let ix0 = (((lo.x + half) / cell).floor() as i32).clamp(0, cnt as i32 - 1);
+            let ix1 = (((hi.x + half) / cell).ceil() as i32).clamp(0, cnt as i32 - 1);
+            let iy0 = (((lo.y + half) / cell).floor() as i32).clamp(0, cnt as i32 - 1);
+            let iy1 = (((hi.y + half) / cell).ceil() as i32).clamp(0, cnt as i32 - 1);
+            for j in iy0..=iy1 {
+                for i in ix0..=ix1 {
+                    let p = vec2(
+                        -half + (i as f32 + 0.5) * cell,
+                        -half + (j as f32 + 0.5) * cell,
+                    );
+                    if inside_poly(p, ps, holes) {
+                        land_cells[j as usize * cnt + i as usize] = *colour;
+                    }
+                }
+            }
+        }
+    }
     let m = &mut w.large;
     m.kind = LANDUSE;
     if elev_clone.is_some() {
         // Draped terrain grid over the loaded area plus an apron to the horizon.
-        let (half, cell, far) = (950f32, 15f32, 4500f32);
-        let cnt = (2. * half / cell).round() as usize;
         let pt = |x: f32, z: f32| {
             let p = vec2(x, z);
             // Dip the terrain mesh toward the analytic surface near roads so
             // mesh chords between cells can never cover the road ribbon.
             let low = match &clear_grid {
-                Some(cg) => 0.38 * (1. - (sample_grid(cg, en.max(2), estep, p) / 7.).clamp(0., 1.)),
+                Some(cg) => 0.46 * (1. - (sample_grid(cg, en.max(2), estep, p) / 7.).clamp(0., 1.)),
                 None => 0.,
             };
             xyz(p, ground_at(p) - 0.04 - low)
@@ -1083,13 +1467,18 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                     pt(x0 + cell, z0 + cell),
                     pt(x0, z0 + cell),
                 );
-                // Broad ground tint by elevation (urban -> hillside -> rock);
-                // small land-use polygons overlay the categories on top.
+                // Broad ground tint by elevation (urban -> hillside -> rock).
                 let e = (a.y + c.y) * 0.5;
                 let mut col = lerp_col(0x9aa08e, 0x6d7f56, (e / 26.).clamp(0., 1.));
                 col = lerp_col(col, 0x8d8a7d, ((e - 42.) / 30.).clamp(0., 1.));
-                if let Some(cover_col) = crate::worldcover::tint(cover.at(moved((lat, lon), vec2(x0 + cell * 0.5, z0 + cell * 0.5)))) {
+                if let Some(cover_col) = crate::worldcover::tint(
+                    cover.at(moved((lat, lon), vec2(x0 + cell * 0.5, z0 + cell * 0.5))),
+                ) {
                     col = lerp_col(col, cover_col, 0.75);
+                }
+                let land = land_cells[j * cnt + i];
+                if land != 0 {
+                    col = lerp_col(col, land, 0.88);
                 }
                 let hsh = (x0 * 12.9898 + z0 * 78.233).sin().abs();
                 col = shade(col, 0.92 + 0.16 * hsh);
@@ -1146,11 +1535,6 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
             0x9aa08e,
         );
     }
-    // Real land-use polygons from the vector tiles, draped over the terrain.
-    for (ps, holes, colour, off) in &lands {
-        let jy = *off + (ps[0].x * 12.9898 + ps[0].y * 78.233).sin().abs() * 0.004;
-        flat_fill(m, ps, holes, |p| ground_at(p) + jy, *colour);
-    }
     m.kind = WATER;
     for ((ps, holes), y) in water.iter().zip(&water_ys) {
         flat_fill(m, ps, holes, |_| *y, 0x438fa6);
@@ -1172,8 +1556,10 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
         let p = vec2(rng.range(-780., 780.), rng.range(-780., 780.));
         let land = cover.at(moved((lat, lon), p));
         if let Some(class) = land {
-            if class != 10 && (class != 20 || rng.f() > 0.21)
-                && (class != 50 || rng.f() > 0.035) {
+            if !matches!(class, 10 | 95)
+                && (class != 20 || rng.f() > 0.21)
+                && (class != 50 || rng.f() > 0.035)
+            {
                 continue;
             }
         } else if rng.f() > 0.26 {
@@ -1181,7 +1567,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
         }
         let (s, _, d) = w.near(p);
         if d < s.width * 0.5 + 2.
-            || (land != Some(10) && d > 26.)
+            || (!matches!(land, Some(10 | 95)) && d > 26.)
             || w.wall_contact(p).is_some()
             || water
                 .iter()
@@ -1233,6 +1619,7 @@ mod tests {
         assert!(next.0 > center.0 && next.1 > center.1);
         let old = moved(next, vec2(-490., 20.));
         assert!((old.0 - center.0).abs() < 0.000001 && (old.1 - center.1).abs() < 0.000001);
+        assert!(positioned(center, next).distance(vec2(490., -20.)) < 0.01);
         assert!(lookup("95, 20").is_err());
     }
     #[test]
@@ -1259,5 +1646,65 @@ mod tests {
                 })
                 .sum();
         assert!((sum - area(&polygon)).abs() < 0.00001);
+    }
+    #[test]
+    fn street_names_do_not_jump_to_crossing_or_parallel_roads() {
+        let mut w = World::new("Test", true);
+        for (y, name) in [(0., "Local street"), (24., "Avenue")] {
+            w.road(name, &[vec2(0., y), vec2(80., y)], 8., false);
+        }
+        let labels = [
+            StreetName {
+                a: vec2(0., 0.),
+                b: vec2(80., 0.),
+                text: "Main Street".to_owned(),
+            },
+            StreetName {
+                a: vec2(39., -10.),
+                b: vec2(39., 34.),
+                text: "Cross Street".to_owned(),
+            },
+            StreetName {
+                a: vec2(0., 24.),
+                b: vec2(80., 24.),
+                text: "North Road".to_owned(),
+            },
+        ];
+        apply_street_names(&mut w, &labels);
+        assert_eq!(w.roads, ["Main Street", "North Road"]);
+    }
+    #[test]
+    fn osrm_turns_follow_road_distance_and_detect_deviation() {
+        let start = (40., -73.);
+        let turn = moved(start, vec2(0., -100.));
+        let end = moved(start, vec2(100., -100.));
+        let json = serde_json::json!({
+            "routes": [{
+                "distance": 200, "duration": 120,
+                "geometry": {"coordinates": [
+                    [start.1, start.0], [turn.1, turn.0], [end.1, end.0]
+                ]},
+                "legs": [{"steps": [
+                    {"name":"Main Street","maneuver":{"type":"depart","location":[start.1,start.0]}},
+                    {"name":"East Street","maneuver":{"type":"turn","modifier":"right","location":[turn.1,turn.0]}},
+                    {"name":"","maneuver":{"type":"arrive","location":[end.1,end.0]}}
+                ]}]
+            }]
+        });
+        let route = parse_route(&json, "Test destination".to_owned()).unwrap();
+        let g = guidance(&route, moved(start, vec2(0., -30.))).unwrap();
+        assert!(
+            g.instruction.contains("right onto East Street"),
+            "{}",
+            g.instruction
+        );
+        assert!((g.metres_to_turn - 70.).abs() < 1.);
+        assert!((g.metres_left - 170.).abs() < 1.);
+        assert!(
+            guidance(&route, moved(start, vec2(60., -20.)))
+                .unwrap()
+                .off_route
+        );
+        assert!(guidance(&route, end).unwrap().arrived);
     }
 }

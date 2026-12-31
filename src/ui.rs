@@ -1,4 +1,12 @@
-use crate::{car::*, engine::Engine, mesh::*, sim::*, wheel::*, world::*};
+use crate::{
+    car::*,
+    engine::Engine,
+    garage::{self, Vehicle},
+    mesh::*,
+    sim::*,
+    wheel::*,
+    world::*,
+};
 use fontdue::{Font, FontSettings};
 use glam::*;
 use std::f32::consts::*;
@@ -8,15 +16,59 @@ const MUTED: u32 = 0xa8bdcc;
 const GOLD: u32 = 0xffb653;
 const MINT: u32 = 0x58efbf;
 const RED: u32 = 0xff633e;
-const PAUSE_HEIGHT: f32 = 608.;
+const PAUSE_HEIGHT: f32 = 736.;
 const ENGINE_WIDTH: f32 = 81.;
 /// Track hit/draw rectangle (logical coordinates) of the pause-menu 0-100 slider.
 pub fn accel_slider_geom(w: f32, h: f32) -> (f32, f32, f32, f32) {
     let y0 = (h - PAUSE_HEIGHT) * 0.5;
     (w * 0.5 - 272. + 190., y0 + 441., 300., 26.)
 }
+pub fn grip_slider_geom(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let (x, y, width, height) = accel_slider_geom(w, h);
+    (x, y + 50., width, height)
+}
+pub fn vehicle_at(w: f32, h: f32, x: f32, y: f32) -> Option<isize> {
+    let left = w * 0.5 - 272. + 190.;
+    let top = (h - PAUSE_HEIGHT) * 0.5 + 550.;
+    if !(top..top + 33.).contains(&y) {
+        return None;
+    }
+    if (left..left + 36.).contains(&x) {
+        Some(-1)
+    } else if ((left + 264.0)..(left + 300.0)).contains(&x) {
+        Some(1)
+    } else {
+        None
+    }
+}
 fn engine_origin(w: f32, h: f32) -> (f32, f32) {
-    (w * 0.5 - 132., (h - PAUSE_HEIGHT) * 0.5 + 487.)
+    (w * 0.5 - 132., (h - PAUSE_HEIGHT) * 0.5 + 620.)
+}
+pub fn travel_at(w: f32, h: f32, x: f32, y: f32) -> Option<bool> {
+    let left = w * 0.5 - 308. + 36.;
+    let top = h * 0.5 - 476. * 0.5 + 138. + 148.;
+    if !(top..top + 46.).contains(&y) {
+        return None;
+    }
+    if (left..left + 266.).contains(&x) {
+        Some(true)
+    } else if (left + 279. ..left + 545.).contains(&x) {
+        Some(false)
+    } else {
+        None
+    }
+}
+#[cfg(test)]
+mod navigation_menu_tests {
+    use super::travel_at;
+    #[test]
+    fn travel_buttons_are_distinct_and_bounded() {
+        let (w, h) = (1250., 760.);
+        let y = h * 0.5 - 238. + 138. + 170.;
+        assert_eq!(travel_at(w, h, w * 0.5 - 308. + 55., y), Some(true));
+        assert_eq!(travel_at(w, h, w * 0.5 - 308. + 340., y), Some(false));
+        assert_eq!(travel_at(w, h, w * 0.5 - 308. + 311., y), None);
+    }
 }
 pub fn engine_at(w: f32, h: f32, x: f32, y: f32) -> Option<Engine> {
     let (left, top) = engine_origin(w, h);
@@ -167,24 +219,23 @@ impl Ui {
         self.w = size.0 as f32 / scale;
         self.h = size.1 as f32 / scale;
     }
-    fn mini(&mut self, w: &World, c: Car, sim: &Sim) {
+    fn mini(&mut self, w: &World, c: Car, sim: &Sim, route: &[Vec2]) {
         let center = vec2(120., self.h - 124.);
         self.panel(23., self.h - 217., 194., 194., 15., INK, 0.68);
         let project = |p: Vec2| center + Mat2::from_angle(-c.yaw) * (p - c.pos) * 0.62;
-        for s in &w.seg {
-            let a = project(s.a);
-            let b = project(s.b);
+        let top = self.h - 208.;
+        let bottom = self.h - 32.;
+        let clip = |a: Vec2, b: Vec2| {
             let v = b - a;
             let l = v.length();
+            if l < 0.001 {
+                return None;
+            }
             let t = v / l;
             let mut lo = 0f32;
             let mut hi = l;
             for j in 0..2 {
-                let bounds = if j == 0 {
-                    (32., 208.)
-                } else {
-                    (self.h - 208., self.h - 32.)
-                };
+                let bounds = if j == 0 { (32., 208.) } else { (top, bottom) };
                 if t[j].abs() < 0.0001 {
                     if a[j] < bounds.0 || a[j] > bounds.1 {
                         hi = -1.;
@@ -196,10 +247,13 @@ impl Ui {
                     hi = hi.min(m.max(n));
                 }
             }
-            if hi > lo {
+            (hi > lo).then_some((a + t * lo, a + t * hi))
+        };
+        for s in &w.seg {
+            if let Some((a, b)) = clip(project(s.a), project(s.b)) {
                 self.line(
-                    a + t * lo,
-                    a + t * hi,
+                    a,
+                    b,
                     (s.width * 0.63).max(2.),
                     if s.road == 0 && !w.city {
                         GOLD
@@ -209,6 +263,15 @@ impl Ui {
                     0.94,
                 );
             }
+        }
+        for points in route.windows(2) {
+            if let Some((a, b)) = clip(project(points[0]), project(points[1])) {
+                self.line(a, b, 5., MINT, 0.98);
+            }
+        }
+        if let Some(&target) = route.last() {
+            let at = center + (project(target) - center).clamp_length_max(77.);
+            self.panel(at.x - 4., at.y - 4., 8., 8., 4., GOLD, 1.);
         }
         if sim.race {
             let p = project(w.along(w.route_len * sim.target as f32 / GATES as f32).0);
@@ -255,6 +318,10 @@ impl Ui {
         fps: f32,
         rt: bool,
         feedback: Option<(&str, bool)>,
+        route: &[Vec2],
+        destination: Option<&str>,
+        guidance: Option<&crate::maps::Guidance>,
+        weather: Option<crate::maps::Weather>,
     ) {
         let c = sim.car;
         // Keep the driving UI small on large displays, leaving menu sizes unchanged.
@@ -264,7 +331,7 @@ impl Ui {
         self.h *= scale;
         let x = self.w;
         let y = self.h;
-        self.mini(w, c, sim);
+        self.mini(w, c, sim, route);
         self.panel(23., 22., 227., 63., 15., INK, 0.84);
         for j in 0..3 {
             let a = vec2(39. + j as f32 * 8., 51.);
@@ -283,6 +350,12 @@ impl Ui {
             22.,
             WHITE,
         );
+        if let Some(weather) = weather {
+            let label = format!("{}   /   {:.0} C", weather.description, weather.temperature);
+            let width = self.width(&label, 15.) + 24.;
+            self.panel(x - width - 23., 74., width, 29., 8., INK, 0.77);
+            self.text(x - width - 11., 81., &label, 15., WHITE);
+        }
         let (label, color) = if wheel.live.is_none() {
             ("KEYBOARD", MUTED)
         } else if wheel.armed {
@@ -322,6 +395,15 @@ impl Ui {
             )
         } else if sim.off {
             "OFF ROAD    /    R  Recover".to_owned()
+        } else if let (Some(destination), Some(g)) = (destination, guidance) {
+            if g.arrived {
+                format!("GPS   /   Arrived near {destination}")
+            } else {
+                format!(
+                    "GPS   /   {destination}   {:.1} km by road",
+                    g.metres_left / 1000.
+                )
+            }
         } else if w.city {
             format!("{}   /   {}", w.name, road)
         } else {
@@ -337,7 +419,169 @@ impl Ui {
             19.,
             if sim.race || sim.off { GOLD } else { WHITE },
         );
+        if let Some(center) = w.center {
+            let (lat, lon) = crate::maps::moved(center, c.pos);
+            let position = format!("OSM  {lat:.5}, {lon:.5}   /   ~1.8 km loaded area");
+            let width = self.width(&position, 13.) + 28.;
+            self.panel((x - width) / 2., 70., width, 26., 8., INK, 0.72);
+            self.center(x / 2., 76., &position, 13., MINT);
+        }
+        if let Some(g) = guidance {
+            // Windshield-style HUD in cockpit, compact turn banner in chase.
+            // It remains readable without relying on the tiny 3D display.
+            let (bx, by, bw) = (23., 139., if mode == 1 { 416. } else { 395. });
+            self.panel(
+                bx,
+                by,
+                bw,
+                89.,
+                13.,
+                INK,
+                if mode == 1 { 0.67 } else { 0.86 },
+            );
+            self.rect(
+                bx + 14.,
+                by + 14.,
+                4.,
+                60.,
+                if g.off_route { GOLD } else { MINT },
+                1.,
+            );
+            let turn = if g.metres_to_turn >= 1000. {
+                format!("{:.1} km", g.metres_to_turn / 1000.)
+            } else {
+                format!("{:.0} m", g.metres_to_turn)
+            };
+            self.text(bx + 30., by + 9., &turn, 29., MINT);
+            let arrow = vec2(bx + bw - 49., by + 29.);
+            let color = if g.off_route { GOLD } else { MINT };
+            match g.direction {
+                crate::maps::Turn::Left | crate::maps::Turn::Right => {
+                    let side = if g.direction == crate::maps::Turn::Left {
+                        -1.
+                    } else {
+                        1.
+                    };
+                    self.line(
+                        arrow + vec2(-side * 12., 13.),
+                        arrow + vec2(-side * 12., -1.),
+                        5.,
+                        color,
+                        1.,
+                    );
+                    self.line(
+                        arrow + vec2(-side * 12., -1.),
+                        arrow + vec2(side * 12., -1.),
+                        5.,
+                        color,
+                        1.,
+                    );
+                    self.line(
+                        arrow + vec2(side * 12., -1.),
+                        arrow + vec2(side * 4., -9.),
+                        5.,
+                        color,
+                        1.,
+                    );
+                    self.line(
+                        arrow + vec2(side * 12., -1.),
+                        arrow + vec2(side * 4., 7.),
+                        5.,
+                        color,
+                        1.,
+                    );
+                }
+                _ => {
+                    self.line(arrow + vec2(0., 12.), arrow + vec2(0., -12.), 5., color, 1.);
+                    self.line(
+                        arrow + vec2(0., -12.),
+                        arrow + vec2(-8., -4.),
+                        5.,
+                        color,
+                        1.,
+                    );
+                    self.line(arrow + vec2(0., -12.), arrow + vec2(8., -4.), 5., color, 1.);
+                }
+            }
+            let instruction: String = g.instruction.chars().take(38).collect();
+            self.text(bx + 30., by + 42., &instruction, 18., WHITE);
+            self.text(
+                bx + 30.,
+                by + 67.,
+                &format!(
+                    "{:.1} km left  /  ~{} min  /  OSRM",
+                    g.metres_left / 1000.,
+                    g.eta_minutes
+                ),
+                13.,
+                MUTED,
+            );
+        }
+        if mode == 1 {
+            // Compact driver readout sits above the windshield: do not cover
+            // the live exterior-camera composite on the center display.
+            self.panel(x - 202., 91., 179., 99., 12., INK, 0.78);
+            self.text(
+                x - 189.,
+                99.,
+                &format!("{:03} km/h", (c.speed.abs() * 3.6).round() as u32),
+                25.,
+                WHITE,
+            );
+            self.text(
+                x - 189.,
+                137.,
+                &format!(
+                    "{}  /  GRIP {:.1}x",
+                    if c.neutral {
+                        "N".to_string()
+                    } else if c.rev {
+                        "R".to_string()
+                    } else if c.manual {
+                        c.gear().to_string()
+                    } else {
+                        format!("D{}", c.gear())
+                    },
+                    sim.grip_scale
+                ),
+                13.,
+                MINT,
+            );
+            for (i, (name, level, color)) in [
+                ("G", input.gas, MINT),
+                ("B", input.brake, RED),
+                ("C", input.clutch, 0x75b6ee),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let xx = x - 188. + i as f32 * 57.;
+                self.text(xx, 158., name, 12., MUTED);
+                self.rect(xx + 13., 164., 33., 4., WHITE, 0.22);
+                self.rect(xx + 13., 164., 33. * level, 4., color, 1.);
+            }
+            (self.w, self.h) = original;
+            return;
+        }
         self.panel(x - 266., y - 176., 243., 153., 15., INK, 0.72);
+        if c.damage > 0. {
+            self.panel(x - 266., y - 214., 243., 31., 9., INK, 0.82);
+            let status = if c.damage >= 0.80 {
+                "CRITICAL"
+            } else if c.damage >= 0.50 {
+                "HEAVY"
+            } else {
+                "DAMAGE"
+            };
+            let label = format!("{status}  {:02.0}%   /   R Repair", c.damage * 100.);
+            self.center(
+                x - 144.5,
+                y - 206.,
+                &label,
+                15.,
+                if c.damage >= 0.50 { RED } else { GOLD },
+            );
+        }
         let speed = format!("{:03}", (c.speed.abs() * 3.6).round() as u32);
         self.text(x - 248., y - 153., &speed, 68., WHITE);
         self.text(x - 126., y - 120., "km/h", 17., MUTED);
@@ -389,16 +633,22 @@ impl Ui {
         }
         (self.w, self.h) = original;
     }
-    pub fn credits(&mut self) {
+    pub fn credits(&mut self, weather: bool, cover: bool, route: bool) {
         let (x, y) = (self.w, self.h);
-        self.panel(x / 2. - 235., y - 37., 470., 26., 7., INK, 0.77);
-        self.center(
-            x / 2.,
-            y - 30.,
-            "OpenFreeMap  © OpenMapTiles  © OpenStreetMap contributors  /  ODbL",
-            14.,
-            WHITE,
-        );
+        let mut label =
+            String::from("OpenFreeMap  © OpenMapTiles  © OpenStreetMap contributors / ODbL");
+        if cover {
+            label.push_str("  /  ESA WorldCover 2021");
+        }
+        if route {
+            label.push_str("  /  OSRM");
+        }
+        if weather {
+            label.push_str("  /  Open-Meteo");
+        }
+        let width = self.width(&label, 13.) + 28.;
+        self.panel((x - width) / 2., y - 37., width, 26., 7., INK, 0.77);
+        self.center(x / 2., y - 30., &label, 14., WHITE);
     }
     pub fn toast(&mut self, txt: &str) {
         let w = self.width(txt, 18.) + 52.;
@@ -428,12 +678,14 @@ impl Ui {
         wet: bool,
         accel_time: f32,
         engine: Engine,
+        grip: f32,
+        vehicle: Vehicle,
     ) {
         let (x, y) = self.menu_frame(
             "Drive options",
             "ROADBOUND    /    PAUSED",
             PAUSE_HEIGHT,
-            "ESC  Return to road   /   LEFT-RIGHT adjusts launch time",
+            "ESC  Return   /   F4  Quest VR   /   LEFT-RIGHT  Launch time",
         );
         let graphics = format!(
             "Ray tracing {}     /     {} pavement",
@@ -450,8 +702,11 @@ impl Ui {
                 "G   /   Z",
                 "Wheel settings     /     Set current wheel center",
             ),
-            ("M", "Travel to a real place or the offline route"),
-            ("N   /   R", "Day or night     /     Recover"),
+            (
+                "M   /   F3",
+                "Travel     /     GPS route on real-world maps",
+            ),
+            ("N   /   R", "Day or night     /     Recover and repair"),
             (
                 "T",
                 if city {
@@ -500,6 +755,39 @@ impl Ui {
             format!("{accel_time:.0} s")
         };
         self.text(x + 544. - self.width(&val, 17.), gy + 1., &val, 17., WHITE);
+        let (gx, gy, gw, gh) = grip_slider_geom(self.w, self.h);
+        let t = garage::grip_position(grip);
+        self.text(x, gy + 1., "Tire grip", 17., MINT);
+        let cy = gy + gh * 0.5;
+        self.rect(gx, cy - 3.5, gw, 7., WHITE, 0.19);
+        self.rect(gx, cy - 3.5, gw * t, 7., MINT, 1.);
+        self.panel(gx + gw * t - 8., cy - 11., 16., 22., 5., WHITE, 1.);
+        let label = if grip < 10. {
+            format!("{grip:.2}x")
+        } else {
+            format!("{grip:.0}x")
+        };
+        self.text(
+            x + 544. - self.width(&label, 17.),
+            gy + 1.,
+            &label,
+            17.,
+            WHITE,
+        );
+        let left = gx;
+        let top = (self.h - PAUSE_HEIGHT) * 0.5 + 550.;
+        self.text(x, top + 7., "Body  /  X", 17., MINT);
+        self.panel(left, top, 300., 33., 7., WHITE, 0.10);
+        self.center(left + 18., top + 7., "<", 20., MINT);
+        self.center(left + 150., top + 8., vehicle.label(), 18., WHITE);
+        self.center(left + 282., top + 7., ">", 20., MINT);
+        self.text(
+            x,
+            top + 43.,
+            "Import OBJ cars: see README / Custom cars (restart to load)",
+            14.,
+            MUTED,
+        );
         let (left, top) = engine_origin(self.w, self.h);
         self.text(x, top + 7., "Engine  /  E", 17., MINT);
         for (i, preset) in Engine::ALL.into_iter().enumerate() {
@@ -524,8 +812,12 @@ impl Ui {
         }
         self.text(left, top + 39., engine.description(), 15., MUTED);
     }
-    pub fn travel(&mut self, query: &str, busy: bool, error: &str) {
-        let (x, y) = self.menu("Where to?", "TRAVEL    /    WORLD ROADS");
+    pub fn travel(&mut self, query: &str, busy: bool, error: &str, gps: bool, on_map: bool) {
+        let (x, y) = if gps {
+            self.menu("Set a destination", "GPS    /    OSRM")
+        } else {
+            self.menu("Where to?", "TRAVEL    /    WORLD ROADS")
+        };
         self.text(
             x,
             y,
@@ -547,25 +839,62 @@ impl Ui {
         );
         self.text(
             x,
-            y + 110.,
+            y + 109.,
             if busy {
-                "Loading streets..."
+                "Finding roads and route..."
+            } else if gps {
+                "RETURN  Navigate     /     TAB  Clear route"
             } else {
-                "RETURN    Load real roads        TAB    Azure Pass offline"
+                "Choose what happens at your destination:"
             },
             18.,
             MINT,
         );
-        self.text(x, y + 156., error, 16., GOLD);
-        for (j, s) in [
-            "Place searches go to OpenStreetMap Nominatim when submitted.",
-            "Street and building tiles come from OpenFreeMap. Roads are simplified.",
-            "© OpenStreetMap contributors   /   openstreetmap.org/copyright",
-        ]
-        .iter()
-        .enumerate()
-        {
-            self.text(x, y + 208. + j as f32 * 21., s, 15., MUTED);
+        if !gps {
+            for (i, (title, subtitle)) in [
+                (
+                    "1  NAVIGATE",
+                    if on_map {
+                        "Turn-by-turn from here"
+                    } else {
+                        "Load a starting map first"
+                    },
+                ),
+                ("2  DRIVE THERE", "Load destination for free driving"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bx = x + i as f32 * 279.;
+                self.panel(
+                    bx,
+                    y + 148.,
+                    266.,
+                    46.,
+                    9.,
+                    if i == 0 { MINT } else { GOLD },
+                    0.21,
+                );
+                self.text(bx + 13., y + 158., title, 17., WHITE);
+                self.text(bx + 13., y + 181., subtitle, 12., MUTED);
+            }
+        }
+        self.text(x, y + 205., error, 16., GOLD);
+        let notes = if gps {
+            [
+                "Follow the teal route and next-turn HUD.",
+                "Route and maneuvers use OSRM / OpenStreetMap.",
+                "© OpenStreetMap contributors   /   OSRM routing",
+            ]
+        } else {
+            [
+                "1 navigates from your current real-world map; 2 starts there.",
+                "Place lookup uses Nominatim; streets come from OpenFreeMap.",
+                "© OpenStreetMap contributors   /   openstreetmap.org/copyright",
+            ]
+        };
+        for (j, s) in notes.iter().enumerate() {
+            self.text(x, y + 230. + j as f32 * 21., s, 15., MUTED);
         }
     }
     fn action(&mut self, x: f32, y: f32, width: f32, label: &str, primary: bool) {

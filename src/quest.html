@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roadbound Ultra — Quest VR</title>
+<style>
+  body { margin: 10vh auto; padding: 0 1.5rem; max-width: 35rem; color: #eaf3fa;
+    background: #111c28; font: 18px/1.5 system-ui, sans-serif; }
+  button { font: inherit; font-weight: bold; background: #58efbf; color: #101b24;
+    border: none; border-radius: .65rem; padding: .65rem 1.5rem; }
+  button:disabled { opacity: .45; }
+  #status { color: #afd6e7; }
+  canvas { width: 1px; height: 1px; position: absolute; opacity: 0; pointer-events: none; }
+</style>
+<h1>Roadbound Ultra VR</h1>
+<p>Face forward in your seat, then enter the VR cockpit. Drive with the wheel or keyboard connected to the Mac.</p>
+<button id="enter" type="button" disabled>Enter VR</button>
+<p id="status" aria-live="polite">Checking headset support…</p>
+<p>Press <b>A</b> on the right Quest controller to recenter. Use the Meta button to exit. Game audio plays on the Mac.</p>
+<canvas id="xr"></canvas>
+<script type="module">
+const enter = document.querySelector("#enter");
+const status = document.querySelector("#status");
+const canvas = document.querySelector("#xr");
+
+// Match the overscan in the Mac projection. Each XR refresh rotates the
+// last completed stereo frame into the latest headset orientation.
+const vertex = `#version 300 es
+out vec2 ndc;
+void main() {
+  ndc = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2. - 1.;
+  gl_Position = vec4(ndc, 0., 1.);
+}`;
+const fragment = `#version 300 es
+precision highp float;
+in vec2 ndc;
+out vec4 color;
+uniform sampler2D stereo;
+uniform mat3 intoSource;
+uniform vec4 optics, original;
+uniform float eye;
+void main() {
+  vec3 ray = intoSource * vec3((ndc + optics.zw) / optics.xy, -1.);
+  if (ray.z > -0.01) { color = vec4(.025, .032, .042, 1.); return; }
+  vec2 uv = ((ray.xy / -ray.z) * original.xy - original.zw) * .5 + .5;
+  float margin = min(min(uv.x, 1.-uv.x), min(uv.y, 1.-uv.y));
+  vec2 pixel = 1. / vec2(textureSize(stereo, 0));
+  uv.x = (clamp(uv.x, pixel.x, 1.-pixel.x) + eye) * .5;
+  uv.y = clamp(1.-uv.y, pixel.y, 1.-pixel.y);
+  vec3 image = texture(stereo, uv).rgb;
+  color = vec4(mix(vec3(.025, .032, .042), image, smoothstep(0., .045, margin)), 1.);
+}`;
+const overscan = 0.82;
+
+function compile(gl, type, source) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+  return shader;
+}
+
+function createRenderer(gl) {
+  const program = gl.createProgram();
+  const vert = compile(gl, gl.VERTEX_SHADER, vertex);
+  const frag = compile(gl, gl.FRAGMENT_SHADER, fragment);
+  gl.attachShader(program, vert);
+  gl.attachShader(program, frag);
+  gl.linkProgram(program);
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  const uniforms = Object.fromEntries(
+    ["intoSource", "optics", "original", "eye", "stereo"].map(name => [name, gl.getUniformLocation(program, name)])
+  );
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) {
+    gl.texParameteri(gl.TEXTURE_2D, p, gl.LINEAR);
+  }
+  for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) {
+    gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+  }
+  return {program, uniforms, texture};
+}
+
+function transform(view) {
+  const {position, orientation, matrix} = view.transform;
+  const p = view.projectionMatrix;
+  return {
+    p: [position.x, position.y, position.z],
+    q: [orientation.x, orientation.y, orientation.z, orientation.w],
+    f: [p[0], p[5], p[8], p[9]],
+    r: [matrix[0], matrix[1], matrix[2], matrix[4], matrix[5], matrix[6], matrix[8], matrix[9], matrix[10]]
+  };
+}
+
+function intoSource(source, target) {
+  const result = new Float32Array(9);
+  for (let col = 0; col < 3; ++col) {
+    for (let row = 0; row < 3; ++row) {
+      const s = row * 3;
+      const t = col * 3;
+      result[t + row] = source[s] * target[t] + source[s + 1] * target[t + 1] + source[s + 2] * target[t + 2];
+    }
+  }
+  return result;
+}
+
+async function requestImage(state, eyes) {
+  state.pending = true;
+  const generation = state.generation;
+  try {
+    const response = await fetch("/frame", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(eyes.map(({p, q, f}) => ({p, q, f}))),
+      signal: state.abort.signal
+    });
+    if (!response.ok) return;
+    const bitmap = await createImageBitmap(await response.blob());
+    if (state.abort.signal.aborted || generation !== state.generation) {
+      bitmap.close();
+      return;
+    }
+    state.bitmap?.close();
+    state.bitmap = bitmap;
+    state.source = eyes;
+  } catch (error) {
+    if (!state.abort.signal.aborted) status.textContent = "Waiting for Roadbound on the Mac…";
+  } finally {
+    state.pending = false;
+  }
+}
+
+enter.addEventListener("click", async () => {
+  enter.disabled = true;
+  let session;
+  try {
+    session = await navigator.xr.requestSession("immersive-vr", {requiredFeatures: ["local"]});
+    const gl = canvas.getContext("webgl2", {alpha: false, antialias: false, xrCompatible: true});
+    if (!gl) throw new Error("WebGL 2 is unavailable");
+    await gl.makeXRCompatible();
+    const render = createRenderer(gl);
+    const base = await session.requestReferenceSpace("local");
+    const layer = new XRWebGLLayer(session, gl, {alpha: false, antialias: false});
+    session.updateRenderState({baseLayer: layer, depthNear: 0.055, depthFar: 4600});
+    const state = {abort: new AbortController(), pending: false, generation: 0, bitmap: null, source: null};
+    let space, rendered;
+    let held = false;
+    base.addEventListener("reset", () => { space = null; rendered = null; });
+    session.addEventListener("end", () => {
+      state.abort.abort();
+      state.bitmap?.close();
+      gl.deleteTexture(render.texture);
+      gl.deleteProgram(render.program);
+      status.textContent = "VR ended. Enter VR to reconnect.";
+      enter.disabled = false;
+    }, {once: true});
+    status.textContent = "Connected to Quest VR.";
+
+    function draw(_, frame) {
+      session.requestAnimationFrame(draw);
+      const a = Array.from(session.inputSources).some(source =>
+        source.handedness === "right" && source.gamepad?.buttons[4]?.pressed);
+      if ((!held && a) || !space) {
+        const viewer = frame.getViewerPose(base);
+        if (viewer) {
+          const m = viewer.transform.matrix;
+          const yaw = Math.atan2(m[8], m[10]);
+          space = base.getOffsetReferenceSpace(new XRRigidTransform(
+            viewer.transform.position, {x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2)}
+          ));
+          ++state.generation;
+          rendered = null;
+          state.bitmap?.close();
+          state.bitmap = null;
+        }
+      }
+      held = a;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.clearColor(.025, .032, .042, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      const pose = space && frame.getViewerPose(space);
+      if (!pose || pose.views.length !== 2) return;
+      const views = ["left", "right"].map(which => pose.views.find(view => view.eye === which));
+      if (views.some(view => !view)) return;
+      const current = views.map(transform);
+      if (!state.pending) requestImage(state, current);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, render.texture);
+      if (state.bitmap) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, state.bitmap);
+        state.bitmap.close();
+        state.bitmap = null;
+        rendered = state.source;
+      }
+      if (!rendered) return;
+      gl.useProgram(render.program);
+      const u = render.uniforms;
+      gl.uniform1i(u.stereo, 0);
+      for (let i = 0; i < 2; ++i) {
+        const v = layer.getViewport(views[i]);
+        gl.viewport(v.x, v.y, v.width, v.height);
+        gl.uniformMatrix3fv(u.intoSource, false, intoSource(rendered[i].r, current[i].r));
+        gl.uniform4fv(u.optics, current[i].f);
+        gl.uniform4fv(u.original, rendered[i].f.map(value => value * overscan));
+        gl.uniform1f(u.eye, i);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+    }
+    session.requestAnimationFrame(draw);
+  } catch (error) {
+    if (session) await session.end().catch(() => {});
+    status.textContent = `Could not enter VR: ${error.message}`;
+    enter.disabled = false;
+  }
+});
+
+if (navigator.xr && await navigator.xr.isSessionSupported("immersive-vr")) {
+  status.textContent = "Headset ready. Keep the Roadbound window focused on the Mac.";
+  enter.disabled = false;
+} else {
+  status.textContent = "Open this address in Meta Quest Browser. Desktop browsers do not present this VR cockpit.";
+}
+</script>
+</html>

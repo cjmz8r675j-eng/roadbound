@@ -3,6 +3,7 @@ in vec2 uv;
 in float mat;
 in vec4 shadow;
 uniform vec3 car,heading,resolution;
+uniform float viewportX;
 uniform sampler2DShadow depthTex;
 uniform sampler2D paving,grain,meadow,rocks;
 out vec4 outputColor;
@@ -69,7 +70,48 @@ void main(){
         vec3 fogC=mix(vec3(.65,.73,.797),vec3(.07,.113,.186),night);
         float ff=1.-exp(-max(d-12.,0.)*(.00151+night*.0011));
         sc=mix(sc,fogC,ff*.85);
-        outputColor=vec4(grade(sc,gl_FragCoord.xy/resolution.xy*2.-1.),alpha);
+        outputColor=vec4(grade(sc,(gl_FragCoord.xy-vec2(viewportX,0.))/resolution.xy*2.-1.),alpha);
+        return;
+    }
+    if(m==16){
+        // Vehicle touchscreen. Left ~55% holds three live exterior camera or
+        // surround-view feeds; the right side is the heading-up route map,
+        // which the cockpit draws as crisp geometry on top of this surface.
+        // Top status strip and bottom dock are shared across the display.
+        vec2 q=uv;
+        vec3 side=normalize(vec3(-heading.z,0.,heading.x));
+        float camW=.548;
+        float cam=1.-step(camW,q.x);
+        float pane=floor(min(q.x/camW*3.,2.999));
+        float lateral=pane-1.;
+        vec2 lens=vec2(fract(q.x/camW*3.)*2.-1.,(q.y-.49)*2.);
+        vec3 axis=normalize(-heading+side*lateral*1.6);
+        vec3 ray=normalize(axis+side*lens.x*.58+vec3(0.,lens.y*.38,0.));
+        vec3 origin=car+vec3(0.,1.05,0.)-heading*(pane==1.?2.55:.05)+side*lateral*1.13;
+        float range;
+        vec3 feed=tracing>.5
+            ?traceRayB(origin,ray,1.35,false,32.,false,range)
+            :environment(ray,2.3)*vec3(.62,.70,.78);
+        float bars=smoothstep(.895,.905,q.y)*(1.-smoothstep(.095,.105,q.y));
+        float vignette=1.-.42*pow(abs(lens.y),2.4)-.18*abs(lens.x);
+        vec3 cyan=vec3(.20,.77,.88);
+        vec3 ui=vec3(.007,.013,.021);
+        ui+=feed*cam*(1.-bars)*.78*vignette;
+        // thin dividers between the camera panes
+        float sep=1.-smoothstep(0.,.006,min(abs(q.x-camW/3.),abs(q.x-2.*camW/3.)));
+        ui+=vec3(.010,.024,.036)*sep*cam*(1.-bars);
+        // status strip and screen scanline tint
+        ui=mix(ui,vec3(.017,.031,.045),bars*.92);
+        float edge=1.-smoothstep(0.,.004,abs(q.x-camW));
+        ui+=vec3(.03,.13,.17)*edge*(1.-bars);
+        // wrap-around cyan speed meter inside the camera column dock
+        float speedBar=cam*(1.-step(.108,q.y))*step(abs(fract(q.x*46.)-.5),.34)
+            *step(floor(q.x*46.)+.5,tint.r*25.2);
+        ui+=cyan*speedBar*.72;
+        // slight glow on the map side border
+        float border=step(camW,q.x)*(1.-smoothstep(.0,.02,min(q.x-camW,1.-q.x)));
+        ui+=vec3(.02,.07,.09)*border;
+        outputColor=vec4(grade(ui,(gl_FragCoord.xy-vec2(viewportX,0.))/resolution.xy*2.-1.),1.);
         return;
     }
     vec2 p=point.xz;
@@ -282,11 +324,21 @@ void main(){
         base=tint*(.78+.5*texture(grain,lp*2.7).g)*(.9+.2*noise(p*7.));
     }
     if(m==17){
-        // OSM land-use polygon: tint carries the category colour from the tile.
-        base=tint*(.8+.38*texture(paving,p*.045).r)*(.88+.24*noise(p*.33))*(.92+.16*texture(meadow,p*.05).g);
+        // Terrain with OSM land-use tint: natural grass/rock texture modulated
+        // by the per-cell category colour, with fine grain and broad variation.
+        vec2 t=p*.064;
+        vec3 land=texture(meadow,t).rgb;
+        vec3 rock=texture(rocks,t).rgb*2.-1.;
+        norm=normalize(norm+vec3(rock.x,0.,rock.y)*.38);
+        float n=noise(p*.33);
+        float broad=noise(p*.061+3.1);
+        float lum=dot(tint,vec3(.30,.59,.11));
+        vec3 natural=mix(tint*1.18,tint*.80,land.g);
+        natural=mix(natural,land*vec3(.92,.96,.88),.22+.16*(1.-smoothstep(.18,.65,lum)));
+        base=natural*(.80+.31*n+.13*broad+land.r*.16)*(.94+.10*texture(paving,p*.045).r);
     }
     float nd=max(0.,dot(norm,sun));
-    float visibility=shade(nd);
+    float visibility=shade(nd)*(1.-overcast*.62);
     if(tracing>.5&&nd>.001&&length(point-car)<9.&&m!=3&&m!=9){
         // Ray-traced soft shadow of the cars themselves (exact silhouette,
         // sun-disc penumbra), multiplied over the shadow map's world casters.
@@ -348,25 +400,6 @@ void main(){
         c+=vec3(1.,.92,.83)*visibility*(pow(spec,290.)*1.7+pow(spec,34.)*.15)*(1.-night);
     }
     if(m==8)c=tint*(.978+.048*hash(floor(point.xy*1180.)));
-    if(m==16){
-        // Centre display: fake navigation UI in uv space. tint.r (baked into
-        // the vertex colour each frame) is the speed fraction for the bars.
-        vec2 q=uv;
-        vec3 accent=vec3(.15,.75,.9);
-        float gx=min(fract(q.x*18.),1.-fract(q.x*18.));
-        float gy=min(fract(q.y*12.),1.-fract(q.y*12.));
-        float lines=1.-smoothstep(.0,.07,min(gx,gy));
-        float route=min(segd(q,vec2(.07,.30),vec2(.34,.48)),min(segd(q,vec2(.34,.48),vec2(.55,.40)),segd(q,vec2(.55,.40),vec2(.78,.68))));
-        float rline=1.-smoothstep(.006,.022,route);
-        float border=1.-smoothstep(.0,.012,min(min(q.x,1.-q.x),min(q.y,1.-q.y)));
-        float topbar=step(.90,q.y);
-        float col=floor(q.x*10.);
-        float bar=step(q.y,.16)*step(abs(fract(q.x*10.)-.5),.32);
-        float lit=bar*step(col+.5,tint.r*10.);
-        vec3 ui3=vec3(.012,.028,.046)+lines*vec3(.015,.035,.05)+topbar*vec3(.01,.04,.06);
-        ui3+=rline*accent*1.25+border*accent*.18+lit*accent*.75;
-        c=ui3*(.7+.8*night)+base*.12;
-    }
     vec3 beam=point-car;
     float ax=dot(beam,heading);
     float offset=abs(dot(beam,vec3(-heading.z,0.,heading.x)));
@@ -375,5 +408,5 @@ void main(){
     vec3 fog=mix(vec3(.65,.73,.797),vec3(.07,.113,.186),night);
     float f=1.-exp(-max(d-12.,0.)*(.00151+night*.0011));
     c=mix(c,fog,m==3?f*.15:f);
-    outputColor=vec4(grade(c,gl_FragCoord.xy/resolution.xy*2.-1.),1.);
+    outputColor=vec4(grade(c,(gl_FragCoord.xy-vec2(viewportX,0.))/resolution.xy*2.-1.),1.);
 }

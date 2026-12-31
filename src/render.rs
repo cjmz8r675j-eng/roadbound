@@ -210,7 +210,7 @@ impl Renderer {
             // Body geometry stays local. Only the inverse pose changes per frame.
             let car_tree = crate::rays::coupe();
             g.active_texture(gl::TEXTURE8);
-            let _car = texture(&g, true);
+            let car_nodes = texture(&g, true);
             let width = crate::rays::WIDTH;
             g.tex_image_2d(
                 gl::TEXTURE_2D,
@@ -252,7 +252,10 @@ impl Renderer {
                 fb,
                 font,
                 bvh,
+                car_nodes,
+                player_vehicle: crate::garage::Vehicle::Coupe,
                 city: false,
+                stereo: None,
             }
         }
     }
@@ -285,6 +288,32 @@ impl Renderer {
         }
         self.world.upload(&self.g, &v, gl::STATIC_DRAW);
     }
+    pub fn set_player_vehicle(&mut self, vehicle: crate::garage::Vehicle) {
+        if self.player_vehicle == vehicle {
+            return;
+        }
+        let tree = crate::rays::vehicle(vehicle);
+        unsafe {
+            self.g.active_texture(gl::TEXTURE8);
+            self.g.bind_texture(gl::TEXTURE_2D, Some(self.car_nodes));
+            self.g.tex_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA32F as i32,
+                crate::rays::WIDTH as i32,
+                (tree.len() / crate::rays::WIDTH) as i32,
+                0,
+                gl::RGBA,
+                gl::FLOAT,
+                gl::PixelUnpackData::Slice(Some(bytes(&tree))),
+            );
+            self.g.active_texture(gl::TEXTURE0);
+        }
+        self.player_vehicle = vehicle;
+    }
+    pub fn player_vehicle(&self) -> crate::garage::Vehicle {
+        self.player_vehicle
+    }
     fn geometry(&self, view: &View, count: i32, depth: bool) {
         let g = &self.g;
         unsafe {
@@ -310,10 +339,27 @@ impl Renderer {
         ui: &Ui,
         rt: bool,
         wet: bool,
+        weather: Option<crate::maps::Weather>,
     ) {
+        let count = dynm.vs.len() as i32;
+        let light = self.shadow_map(&frame.view, dynm);
+        self.draw_view(
+            frame,
+            &frame.view,
+            count,
+            fx,
+            light,
+            None,
+            0,
+            rt,
+            wet,
+            weather,
+        );
+        self.draw_hud(ui);
+    }
+    fn shadow_map(&self, v: &View, dynm: &Mesh) -> Mat4 {
         let g = &self.g;
-        let v = &frame.view;
-        let sun = vec3(-0.78, 0.84, -0.27).normalize();
+        let sun = sun_direction();
         let rotation = Mat4::look_at_rh(Vec3::ZERO, -sun, Vec3::Y);
         let unit = 114. / 3072.;
         let center = rotation
@@ -333,15 +379,43 @@ impl Renderer {
             g.use_program(Some(self.depth));
             mat(g, self.depth, "vp", light);
             self.geometry(v, count, true);
-            g.bind_framebuffer(gl::FRAMEBUFFER, None);
-            g.viewport(0, 0, v.w, v.h);
+        }
+        light
+    }
+    fn draw_view(
+        &self,
+        frame: &crate::car::Frame,
+        v: &View,
+        count: i32,
+        fx: &Mesh,
+        light: Mat4,
+        target: Option<gl::Framebuffer>,
+        x: i32,
+        rt: bool,
+        wet: bool,
+        weather: Option<crate::maps::Weather>,
+    ) {
+        let g = &self.g;
+        let sun = sun_direction();
+        unsafe {
+            g.disable(gl::BLEND);
+            g.depth_mask(true);
+            g.bind_framebuffer(gl::FRAMEBUFFER, target);
+            g.viewport(x, 0, v.w, v.h);
+            if target.is_some() {
+                g.enable(gl::SCISSOR_TEST);
+                g.scissor(x, 0, v.w, v.h);
+            }
             g.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+            g.disable(gl::SCISSOR_TEST);
             let globals = |p| {
                 g.use_program(Some(p));
                 vec(g, p, "eye", v.eye);
                 vec(g, p, "sun", sun);
                 val(g, p, "night", v.night);
                 val(g, p, "city", self.city as u8 as f32);
+                val(g, p, "overcast", weather.map_or(0., |w| w.clouds));
+                val(g, p, "rain", weather.map_or(0., |w| w.rain));
                 val(g, p, "time", v.time);
             };
             globals(self.sky);
@@ -365,6 +439,7 @@ impl Renderer {
                 vec(g, self.prog, &format!("trafficPaint[{i}]"), *color);
             }
             vec(g, self.prog, "resolution", vec3(v.w as f32, v.h as f32, 0.));
+            val(g, self.prog, "viewportX", x as f32);
             g.enable(gl::DEPTH_TEST);
             g.bind_texture(gl::TEXTURE_2D, Some(self.shadow));
             self.geometry(v, count, false);
@@ -380,12 +455,90 @@ impl Renderer {
                 g.depth_mask(true);
             }
             g.disable(gl::DEPTH_TEST);
+        }
+    }
+    pub fn draw_hud(&self, ui: &Ui) {
+        let g = &self.g;
+        unsafe {
             g.enable(gl::BLEND);
             g.use_program(Some(self.overlay));
             g.bind_texture(gl::TEXTURE_2D, Some(self.font));
             self.hud.upload(g, &ui.vs, gl::STREAM_DRAW);
             g.draw_arrays(gl::TRIANGLES, 0, ui.vs.len() as i32);
         }
+    }
+    pub fn vr_frame(
+        &mut self,
+        frame: &crate::car::Frame,
+        views: &[View; 2],
+        dynm: &Mesh,
+        fx: &Mesh,
+        wet: bool,
+        weather: Option<crate::maps::Weather>,
+    ) -> Result<Vec<u8>, String> {
+        let edge = crate::vr::EYE_SIZE;
+        if self.stereo.is_none() {
+            self.stereo = Some(StereoTarget::new(&self.g, edge)?);
+        }
+        let target = self.stereo.as_ref().unwrap().fb;
+        let count = dynm.vs.len() as i32;
+        let light = self.shadow_map(&frame.view, dynm);
+        for (i, view) in views.iter().enumerate() {
+            self.draw_view(
+                frame,
+                view,
+                count,
+                fx,
+                light,
+                Some(target),
+                i as i32 * edge,
+                false,
+                wet,
+                weather,
+            );
+        }
+        let row = 2 * edge as usize * 4;
+        let mut pixels = vec![0; row * edge as usize];
+        unsafe {
+            self.g.read_pixels(
+                0,
+                0,
+                2 * edge,
+                edge,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                gl::PixelPackData::Slice(Some(&mut pixels)),
+            );
+            self.g.bind_framebuffer(gl::FRAMEBUFFER, None);
+        }
+        let mut stereo = Vec::with_capacity(pixels.len());
+        for line in pixels.chunks_exact(row).rev() {
+            stereo.extend_from_slice(line);
+        }
+        Ok(stereo)
+    }
+    pub fn vr_mirror(&self, size: (u32, u32), ui: &Ui) {
+        let Some(target) = &self.stereo else {
+            return;
+        };
+        let g = &self.g;
+        let w = size.0 as i32;
+        let h = size.1 as i32;
+        let fit = w.min(h);
+        let (x, y) = ((w - fit) / 2, (h - fit) / 2);
+        unsafe {
+            g.bind_framebuffer(gl::FRAMEBUFFER, None);
+            g.clear(gl::COLOR_BUFFER_BIT);
+            g.disable(gl::BLEND);
+            g.disable(gl::DEPTH_TEST);
+            g.viewport(x, y, fit, fit);
+            g.use_program(Some(target.mirror));
+            g.active_texture(gl::TEXTURE0);
+            g.bind_texture(gl::TEXTURE_2D, Some(target.color));
+            g.draw_arrays(gl::TRIANGLES, 0, 3);
+            g.viewport(0, 0, w, h);
+        }
+        self.draw_hud(ui);
     }
     pub fn capture(&self, v: &View, file: &str) {
         let mut b = vec![0u8; (v.w * v.h * 4) as usize];
@@ -463,6 +616,7 @@ impl Buffer {
         }
     }
 }
+#[derive(Clone, Copy)]
 pub struct View {
     pub eye: Vec3,
     pub vp: Mat4,
@@ -488,7 +642,98 @@ pub struct Renderer {
     fb: gl::Framebuffer,
     font: gl::Texture,
     bvh: gl::Texture,
+    car_nodes: gl::Texture,
+    player_vehicle: crate::garage::Vehicle,
     city: bool,
+    stereo: Option<StereoTarget>,
+}
+fn sun_direction() -> Vec3 {
+    vec3(-0.78, 0.84, -0.27).normalize()
+}
+struct StereoTarget {
+    fb: gl::Framebuffer,
+    color: gl::Texture,
+    depth: gl::Renderbuffer,
+    mirror: P,
+}
+impl StereoTarget {
+    fn new(g: &C, size: i32) -> Result<Self, String> {
+        unsafe {
+            let fb = g.create_framebuffer()?;
+            let color = texture(g, false);
+            let depth = match g.create_renderbuffer() {
+                Ok(depth) => depth,
+                Err(e) => {
+                    g.delete_texture(color);
+                    g.delete_framebuffer(fb);
+                    return Err(e);
+                }
+            };
+            let mirror = program(
+                g,
+                SKY,
+                "#version 150 core\nin vec2 uv; out vec4 color; uniform sampler2D imageSrc;
+                 void main(){color=texture(imageSrc,uv*vec2(.25,.5)+vec2(.75,.5));}",
+                &[],
+            );
+            let target = Self {
+                fb,
+                color,
+                depth,
+                mirror,
+            };
+            g.bind_framebuffer(gl::FRAMEBUFFER, Some(fb));
+            g.tex_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA8 as i32,
+                size * 2,
+                size,
+                0,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                gl::PixelUnpackData::Slice(None),
+            );
+            g.framebuffer_texture_2d(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                Some(color),
+                0,
+            );
+            g.bind_renderbuffer(gl::RENDERBUFFER, Some(depth));
+            g.renderbuffer_storage(gl::RENDERBUFFER, gl::DEPTH_COMPONENT24, size * 2, size);
+            g.framebuffer_renderbuffer(
+                gl::FRAMEBUFFER,
+                gl::DEPTH_ATTACHMENT,
+                gl::RENDERBUFFER,
+                Some(depth),
+            );
+            let complete = g.check_framebuffer_status(gl::FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE;
+            g.bind_renderbuffer(gl::RENDERBUFFER, None);
+            g.bind_framebuffer(gl::FRAMEBUFFER, None);
+            if !complete {
+                target.delete(g);
+                return Err("Could not allocate the stereo framebuffer".into());
+            }
+            Ok(target)
+        }
+    }
+    fn delete(self, g: &C) {
+        unsafe {
+            g.delete_framebuffer(self.fb);
+            g.delete_texture(self.color);
+            g.delete_renderbuffer(self.depth);
+            g.delete_program(self.mirror);
+        }
+    }
+}
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if let Some(stereo) = self.stereo.take() {
+            stereo.delete(&self.g);
+        }
+    }
 }
 const SKY: &str = "#version 150 core
 out vec2 uv;

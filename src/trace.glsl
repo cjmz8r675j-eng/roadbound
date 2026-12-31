@@ -152,9 +152,9 @@ float traceShadow(vec3 pos,vec3 n){
         vec3 dir=normalize(sun+(t*cos(ang)+b*sin(ang))*rad);
         float maxT=95.;
         vec3 lo=(invCar*vec4(ro,1.)).xyz,ld=mat3(invCar)*dir;
-        float gate=boxHit(lo,1./(ld+vec3(1e-7)),vec3(0.,.72,0.),vec3(1.30,.78,2.45));
+        float gate=boxHit(lo,1./(ld+vec3(1e-7)),vec3(0.,.96,0.),vec3(1.35,1.04,3.));
         bool occ=false;
-        if(gate<maxT||(abs(lo.x)<1.30&&abs(lo.z)<2.45))
+        if(gate<maxT||(abs(lo.x)<1.35&&abs(lo.z)<3.))
             occ=occludedBVH(carNodes,lo,ld,maxT);
         if(!occ)occ=trafficOccluded(ro,dir,maxT);
         vis+=occ?0.:1.;
@@ -177,8 +177,8 @@ vec3 traceCore(vec3 ro,vec3 rd,float rough,bool road,float maxDist,inout float h
     if(road){
         vec3 localO=(invCar*vec4(ro,1.)).xyz;
         vec3 localD=mat3(invCar)*rd;
-        float gate=boxHit(localO,1./(localD+vec3(1e-7)),vec3(0.,.72,0.),vec3(1.24,.719,2.38));
-        if(gate<best || (abs(localO.x)<1.24 && abs(localO.z)<2.38))
+        float gate=boxHit(localO,1./(localD+vec3(1e-7)),vec3(0.,.96,0.),vec3(1.35,1.04,3.));
+        if(gate<best || (abs(localO.x)<1.35 && abs(localO.z)<3.))
             geometryRay(carNodes,localO,localD,rough,true,best,hit,hitN,hitKind,hitModel);
     }
     for(int k=0;k<int(movingCount);k++)vehicleRay(trafficMatrix[k],trafficPaint[k],0.,ro,rd,best,hit,hitKind);

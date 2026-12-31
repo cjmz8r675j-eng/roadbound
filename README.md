@@ -22,12 +22,14 @@ Open **G → Shifter**, choose a transmission and select **Save & drive**.
 
 Press the clutch to disengage drive, then ease off through the bite point as you add throttle. In manual mode, select a gear with the lever or paddles while the clutch is down. The pedal also disconnects drive in **Automatic**, which handles gear selection for you. The driving HUD shows clutch travel alongside gas and brake. If the meter doesn't reach 100% or reacts at the wrong point, open **G → Clutch setup** to recalibrate just that pedal. Neutral lets the car coast. Stop before changing direction.
 
+In either manual mode, shifting into gear while moving without using the clutch briefly brakes the car. A shift into a gear with a bigger RPM mismatch causes a stronger jolt.
+
 ## Wheel settings
 
 Press **G** or **F2** to pause and open the wheel panel. Click the tabs, drag the sliders or use Tab and the arrow keys. **Save & drive** and **Esc** save tuning, button assignments and transmission mode to `~/Library/Application Support/Roadbound Ultra/controls.json`. To open this panel from Terminal, run `open "dist/Roadbound Ultra.app" --args --wheel`.
 
 - **Steering & pedals** adjusts the input range from 180 to 900 degrees, steering curve, center and pedal dead zones, brake sensitivity and steering inversion. The range is a software mapping. It does not move the physical stops. The animated wheel shows calibrated travel assuming 900 degrees. The percentage shows the resulting steering command.
-- **Force feedback** offers a speed-sensitive centering spring using SDL's Logitech driver. Center the G29, release the accelerator, select **Steering spring**, then **Save & drive**. The switch and strength are saved across launches. **FFB ACTIVE** on the HUD means the driver accepted the effect. The spring starts at about 3 km/h, eases when the car slides, and stops when you pause or switch apps. Press **I** to switch it off and save that choice. If the connection drops, center the wheel and lift off the accelerator to reconnect. If another app has the motor, close it so Roadbound can retry.
+- **Force feedback** offers a speed-sensitive centering spring using SDL's Logitech driver. Center the G29, release the accelerator, select **Steering spring**, then **Save & drive**. The switch and strength are saved across launches. **FFB ACTIVE** on the HUD means the driver accepted the effect. The spring starts at about 3 km/h, eases when the car slides, and stops when you pause or switch apps. Press **I** to toggle it and save that choice. If the connection drops, center the wheel and lift off the accelerator to reconnect. If another app has the motor, close it so Roadbound can retry.
 - **Buttons** lets you click an action and press the desired button on the G29. Reusing an assigned button swaps the two assignments. Esc cancels a pending assignment.
 - **Calibrate** guides you through steering and all three pedals. **Set center** stores the current position as straight ahead. **Reset tuning** restores the sliders and button assignments while preserving calibration. Backspace during calibration restores the original USB mapping.
 
@@ -39,14 +41,18 @@ Press **G** or **F2** to pause and open the wheel panel. Click the tabs, drag th
 | Space | Handbrake |
 | B | Toggle drive and reverse when stopped in Automatic or Paddles mode |
 | C / V | Cycle cameras or paint color |
+| X | Cycle player car body (coupe, sedan, hatchback, wagon, SUV, minivan, pickup, roadster) |
 | Z / G | Center wheel or open wheel settings |
-| I | Switch off motor feedback |
+| I | Toggle motor feedback |
 | M | Travel to a real-world location |
+| F3 | Set or clear a GPS destination on a real-world map |
+| R | Recover to the nearest road and repair the car |
 | T | Start or restart the 12-gate time trial on Azure Pass |
 | Y | Toggle NPC traffic (Azure Pass and cities) |
 | W + S (or both pedals) | Burnout while slow: spin the rear tires, smoke and rubber, creep forward |
 | N / K | Switch day and night or mute engine sound |
 | E | Cycle engine sounds |
+| F4 | Start or stop the Quest USB VR bridge |
 | F | Toggle full screen |
 | L / P | Toggle ray-traced reflections / wet pavement |
 | Esc / Q | Pause or resume / quit from the driving or pause screen |
@@ -59,21 +65,45 @@ The coupe tops out at **400 km/h**. Open the pause menu (**Esc**) to set the **0
 
 Hold the accelerator and brake together while the car is slow (under about 50 km/h) and it does a **burnout**: the rear tires break traction against the brakes, the engine flares in first gear, the car creeps forward and fishtails slightly, thick tire smoke pours from the rear wheels and black rubber marks stay on the road. Releasing either pedal ends it. At higher speed the same two pedals just brake normally. Handbrake slides at speed also leave rubber marks.
 
+Pavement gives the car more cornering grip and less sideways drift. Dry roads grip better than wet roads; the handbrake can still break traction. The pause menu's **Tire grip** slider runs from **0×** (no steering, acceleration or tire braking) through **1×** (original handling) to **1000×**. The first half is linear up to 1×; the second half is logarithmic. In the same menu, choose one of eight **Body** styles with the arrows or press **X** while driving. Body style, paint and grip save separately in `~/Library/Application Support/Roadbound Ultra/garage.json`, leaving G29 settings untouched. Beyond the original sculpted coupe, the seven other bodies use curved, smooth-shaded panels with class-specific rooflines, glass, wheel openings and trim. Their steering responses differ, but their shared collision proxy remains approximate. Impacts with traffic, buildings, and roadside obstacles dent the part of the car that was hit. Taking repeated hits can crumple panels, break lights, and make the car smoke and lose power. The damage meter is above the speedometer. Press **R** to recover and repair.
+
+### Custom cars
+
+To add your own exterior, create a folder such as `~/Library/Application Support/Roadbound Ultra/Cars/my-car/` with **both** `car.json` and `model.obj`:
+
+```json
+{"name":"My Car","base":"Sedan","scale":1.0,"eye_height":1.32}
+```
+
+Export `model.obj` from your 3D editor as an OBJ mesh with the wheels and body included. **Metres, Y up, -Z forward, ground at Y=0, car centered at X=0.** Set `scale` for an editor that exports in another unit. Supported OBJ records are `v`, `vn`, `f`, and `usemtl`; triangle and polygon faces are triangulated, and optional OBJ normals are used. Use material names `paint`/`body` (changeable in-game paint), `glass`, `metal`, `tire`/`rubber`/`dark`, or `light` to pick the matching game material. MTL files, textures, animations, and scripts are not imported. Keep models below **4 MB / 12,000 triangles**, inside **±3.5 m wide, ±5.5 m long, −0.5–4 m high**. The folder name is a stable ID and may contain only letters, digits, `-`, and `_`. Up to 16 cars load when the game starts; restart after adding or editing one. Select it with **X** or the pause-menu **Body** arrows. The built-in bodies are all sculpted from the coupe's smooth spline shell, then reshaped per class (sedan, hatchback, wagon, SUV, minivan, pickup truck, roadster) with their own roof lines, proportions, bed or open cockpit, roof rails or sill cladding, so they share the coupe's glazing, lamps, wheels and trim quality. `base` may be Coupe, Sedan, Hatchback, Wagon, SUV, Minivan, Pickup truck, or Roadster; it supplies steering, approximate collision, and the shared cockpit/hood view. A custom car does **not** get its own suspension, collision hull, interior, or working wheel animation; include its wheels in the OBJ mesh. Imports stay local; the game does not download models or execute code from a car folder.
+
+## Quest 2 VR over USB (experimental)
+
+Quest Link's PC VR runtime is Windows-only. Roadbound instead sends a stereoscopic cockpit through a local USB tunnel to **Meta Quest Browser**. Head position and rotation control the cockpit view. Your Mac still runs the game and receives the G29 or keyboard controls; audio plays through the Mac.
+
+1. On the Quest, enable Developer Mode, plug it into the Mac with a **USB data cable**, then accept **Allow USB debugging** in the headset. Install [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) on the Mac (`brew install --cask android-platform-tools`).
+2. Press **F4** in Roadbound. It looks for the authorized USB Quest, sets up the tunnel, and tries to open Quest Browser. If the page doesn't open, navigate to `http://127.0.0.1:8765/` in **Meta Quest Browser**. From the project directory, `bash scripts/quest_usb.sh` can also set up the connection; the manual tunnel command is `adb -d reverse tcp:8765 tcp:8765`.
+3. Face forward and select **Enter VR** inside the headset. Keep the Roadbound window focused on the Mac. The **A** button on the right Quest controller recenters the view. Change game menus on the Mac. Press the Meta button to leave VR.
+
+The bridge listens only on the Mac's loopback address. Headset frames use two 768 × 768 raster views; the browser reprojects the most recent frame as you turn your head. Scene updates still depend on the Mac's rendering and USB transfer speed, especially in dense cities. This is a streamed cockpit rather than native Quest Link.
+
 ## Rendering (Ultra RT)
 
 With ray tracing on (the default, toggle with **L**), specular rays are traced through a triangle BVH stored in a texture (`src/rays.rs`, `src/trace.glsl`): the player's car paint/glass/chrome, building glass, the wet road and the lake reflect real scene geometry (trees, buildings, traffic, the player car in wet asphalt), plus one extra bounce off glossy hits. The cars also cast a soft ray-traced sun shadow (two jittered sun-disc samples against the car BVH, multiplied over the shadow-map shadows from the world). Output is ACES-tonemapped with a slight saturation lift, vignette and film grain. macOS OpenGL 4.1 has no hardware ray-tracing API, so this is software ray tracing in the fragment shader; a per-pixel diffuse GI ray was measured and removed because miss rays against the 240k-triangle world BVH cost ~100 fps at 2560×1600.
 
 ## Travel
 
-Press **M**, type a place such as San Francisco or Monaco, and hit **Return**. You can also enter decimal coordinates as latitude, longitude. **M** then **Tab** returns to the offline route. New areas load on a worker thread. City mode builds the real street layout from OpenStreetMap vector tiles: building footprints with their mapped heights and facade colours, land-use polygons (residential, parks, forest, beaches and so on), water at sea/lake level, and real terrain elevation from AWS terrarium tiles — roads, buildings and trees are draped over the hills and the elevation grid near roads is benched to the road surface, so Nob Hill and Monaco's hillside streets actually climb.
+Press **M**, type a place such as San Francisco or Monaco (or decimal latitude, longitude), then choose **1 Navigate** or **2 Drive there**. You can click either button; **Return** also selects Drive there. **Drive there** loads a drivable area around the destination for free driving. **Navigate** requests a driving route from your **current position on a real-world map**; if you are on the offline Azure Pass, first select Drive there to load a starting location. The HUD shows the next turn, road name, distance along the route, approximate time remaining, and an off-route warning. The cockpit touchscreen shows a local route overlay alongside simulated camera views. Guidance updates as you move and requests a new route if you stray from it. These directions use **OSRM/OpenStreetMap**, not Google Maps; online access is required, and they are not intended for real-world driving. **M** then **Tab** returns to Azure Pass. On a real-world map, **F3** also opens the destination routing screen; **F3**, then **Tab**, clears the route.
+
+City street alignments, available street names and building footprints are from **OpenStreetMap**, delivered by **OpenFreeMap**. The driving HUD shows the current map coordinates and the approximate 1.8 km loaded area; entering coordinates lets you verify an exact spot. This is a **game rendering of OSM data, not a photographic or complete 1:1 recreation**: building appearance, missing building heights, trees, pedestrians and traffic are simulated. Some streets have no name in the source data. Underground tunnels are omitted rather than incorrectly drawn on the ground; tunnel driving and accurate bridges are not yet supported. **Mapzen Terrain Tiles** (AWS-hosted Terrarium) supply the elevation; the terrain grid is benched around roads so they sit on the hillside. **ESA WorldCover 2021** supplies 10 m land-cover classes for terrain color and tree placement. OpenStreetMap land-use details are blended into the terrain grid rather than drawn as separate sheets, so grass, park and farmland tints stay off the asphalt. **Open-Meteo** supplies current weather, conditions and temperature on the HUD, cloud cover, and wet roads and visible rain when applicable. **P** overrides surface wetness for the current map.
 
 Buildings are more than extruded boxes. Each block gets a facade class suited to its height: brick/stone **masonry** with floor-aligned sash windows, frames, sills, band courses, rain streaks and some balconies; **glazed curtain-wall** towers with mullions, interiors, blinds, curtains, warm night lighting, the odd TV flicker and real ray-traced reflections; or **concrete ribbon-window** offices with spandrel bands. Every building has a stone plinth, shopfronts or glazed lobbies at street level with painted sign bands, striped fabric awnings, a projecting cornice and roof parapet, a membrane/gravel roof and rooftop equipment (HVAC units, stair bulkheads, skylights, water tanks and masts on taller towers).
 
-Pedestrians walk the sidewalks — a crowd near where you start plus people spread across the city streets, and villagers in Azure Pass — as animated low-poly figures with swinging arms and legs, varied outfits, backpacks, long hair and shadows. NPC traffic drives real OSM road lanes in cities (several cars on your starting street plus cars across nearby and outlying roads) and loops along Azure Pass; the ray-traced reflections and shadows see up to 8 moving cars. Some locations still have missing features, overlapping intersections or incomplete collision boundaries. The time trial is on Azure Pass.
+Pedestrians walk the sidewalks — a crowd near where you start plus people spread across the city streets, and villagers in Azure Pass — as animated low-poly figures with swinging arms and legs, varied outfits, backpacks, long hair and shadows. NPC traffic drives real OSM road lanes in cities, keeps to the right-hand lane for its direction of travel and obeys OSM one-way tags on one-way streets, freeways and ramps (several cars on your starting street plus cars across nearby and outlying roads); Azure Pass traffic loops along the two-way pass road. The ray-traced reflections and shadows see up to 8 moving cars. Some locations still have missing features, overlapping intersections or incomplete collision boundaries. The time trial is on Azure Pass.
 
-The cockpit (camera **C**) has a textured leather dashboard with stitching, a centre touchscreen with a live speed-bar readout, a rear-view mirror that ray-traces the scene behind you, climate controls, gear lever, pedals and door cards.
+The cockpit (camera **C**) has a wraparound soft-touch dashboard with stitched leather, an open-pore wood band, an ambient light line, a hidden full-width vent and a frameless digital driver display (gear, speed, range and power meter). In the centre floats a wide **V15-inspired** touchscreen: simulated left/rear/right exterior camera views occupy the left side, and the right side is a heading-up local map of nearby OSM streets with the car marker, active route, destination pin and turn arrow drawn as crisp geometry. These are *game-rendered views*, not physical cameras or Tesla firmware. Nearby geometry and traffic come from the scene's ray-tracing hierarchy; distant views fall back to the environment panorama. Turn off ray tracing with **L** for a faster panorama-only display. VR also renders the seat upholstery, floor and roof liner.
 
-Place names are sent to [OpenStreetMap Nominatim](https://nominatim.openstreetmap.org/) when submitted. A coordinate pair skips the name lookup. The game retrieves surrounding tiles from [OpenFreeMap](https://openfreemap.org/) and elevation tiles from [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) as you drive. Data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) under the ODbL. Tiles © [OpenMapTiles](https://openmaptiles.org/). Azure Pass works without a connection. Online mode needs internet for new areas and relies on service availability; without elevation data a city loads flat instead.
+Place names are sent to [OpenStreetMap Nominatim](https://nominatim.openstreetmap.org/) when submitted. A coordinate pair skips the name lookup. The game retrieves nearby tiles from [OpenFreeMap](https://openfreemap.org/), [Mapzen/AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), and the [ESA WorldCover](https://esa-worldcover.org/) project (2021 v200, CC BY 4.0). Destination requests send start and end coordinates to the [FOSSGIS OSRM server](https://routing.openstreetmap.de/); weather requests send the loaded area's coordinates to [Open-Meteo](https://open-meteo.com/). Data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) under the ODbL. Tiles © [OpenMapTiles](https://openmaptiles.org/). Azure Pass works offline. If elevation or WorldCover is unavailable, cities can still load with flat terrain or OpenStreetMap land-use data. Unavailable weather or navigation does not block travel.
 
 The game stores map and search caches under `~/Library/Caches/Roadbound3D` and a saved wheel profile under `~/Library/Application Support/Roadbound 3D`. There is no account or game telemetry.
 
@@ -93,9 +123,13 @@ To render test frames without driving, run these commands in the project directo
 mkdir -p work
 "dist/Roadbound Ultra.app/Contents/MacOS/Roadbound Ultra" --smoke
 "dist/Roadbound Ultra.app/Contents/MacOS/Roadbound Ultra" --smoke --place Monaco
+"dist/Roadbound Ultra.app/Contents/MacOS/Roadbound Ultra" --smoke --vehicle SUV
+"dist/Roadbound Ultra.app/Contents/MacOS/Roadbound Ultra" --smoke --benchmark --no-hud
 ```
 
 The smoke test uses scripted vehicle inputs and logs the separate USB state. On Azure Pass it scripts a burnout between frames 50 and 88 (gas and brake together) and saves extra quarter and chase camera frames showing the tire smoke and rubber marks. The live example prints input ranges for 100 seconds using the game's wheel module. The automated lap test simulates the vehicle on the offline loop with traffic disabled.
+
+`--benchmark` skips screenshot capture and reports median, p95 and p99 wall-clock frame times after 20 warm-up frames. The reported render-submission time is **not** a GPU timer. The short-run baseline and limitations are in `PERFORMANCE.md`.
 
 ## Rendering and assets
 

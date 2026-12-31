@@ -1,3 +1,4 @@
+use crate::garage::Vehicle;
 use crate::{mesh::*, render::View, sim::*, world::*};
 use glam::*;
 use std::f32::consts::*;
@@ -9,11 +10,97 @@ pub struct Frame {
     pub mode: usize,
     pub paint: u32,
     pub braking: bool,
+    pub vehicle: Vehicle,
     pub view: View,
     pub moving: Vec<(Mat4, Vec3)>,
 }
 impl Frame {
-    pub fn render(&self, w: &World, sim: &Sim, m: &mut Mesh, fx: &mut Mesh) {
+    pub fn vr_view(&self, eye: crate::vr::Eye) -> View {
+        let seat =
+            self.pose * Mat4::from_translation(vec3(-0.32, self.vehicle.eye_height(), 0.306));
+        let camera = seat * Mat4::from_rotation_translation(eye.rotation, eye.offset);
+        View {
+            eye: camera.transform_point3(Vec3::ZERO),
+            vp: eye.projection() * camera.inverse(),
+            w: crate::vr::EYE_SIZE,
+            h: crate::vr::EYE_SIZE,
+            ..self.view
+        }
+    }
+    pub fn vr_cabin(&self, m: &mut Mesh) {
+        // The fixed cockpit camera never sees behind the driver. Give
+        // head-tracked views a floor, headliner, seats, and rear trim.
+        m.model = self.pose;
+        m.kind = 0.;
+        m.block(vec3(0., 0.08, 0.20), vec3(2., 0.14, 2.52), 0x15191e);
+        m.block(vec3(0., 1.54, 0.18), vec3(1.69, 0.035, 1.31), 0x25282c);
+        m.block(vec3(0., 0.80, 1.30), vec3(1.85, 0.17, 0.63), 0x24272c);
+        for side in [-1., 1.] {
+            m.kind = LEATHER;
+            let x = side * 0.44;
+            m.taper(vec3(x, 0.30, 0.43), vec3(0.56, 0.25, 0.67), 0.93, 0x252a32);
+            m.taper(
+                vec3(x, 0.432, 0.43),
+                vec3(0.39, 0.018, 0.53),
+                0.96,
+                0x323a43,
+            );
+            m.model = self.pose
+                * Mat4::from_translation(vec3(x, 0.72, 0.71))
+                * Mat4::from_rotation_x(0.21);
+            m.taper(Vec3::ZERO, vec3(0.54, 0.73, 0.18), 0.74, 0x252b33);
+            m.taper(vec3(0., 0., -0.10), vec3(0.36, 0.57, 0.021), 0.81, 0x343b43);
+            m.block(vec3(0., 0.40, 0.), vec3(0.29, 0.18, 0.17), 0x232831);
+            m.kind = METAL;
+            m.beam(
+                vec3(-0.17, -0.31, -0.102),
+                vec3(-0.13, 0.28, -0.102),
+                0.003,
+                0.003,
+                0x9b8671,
+            );
+            m.beam(
+                vec3(0.17, -0.31, -0.102),
+                vec3(0.13, 0.28, -0.102),
+                0.003,
+                0.003,
+                0x9b8671,
+            );
+            m.kind = LEATHER;
+            m.model = self.pose;
+            m.block(
+                vec3(side * 0.99, 0.49, 0.93),
+                vec3(0.12, 0.58, 0.85),
+                0x22272f,
+            );
+            m.kind = 0.;
+            m.beam(
+                vec3(side, 0.75, 0.65),
+                vec3(side * 0.81, 1.52, 0.47),
+                0.075,
+                0.055,
+                0x262a31,
+            );
+            m.beam(
+                vec3(side * 0.81, 1.52, 0.70),
+                vec3(side, 0.83, 1.35),
+                0.08,
+                0.055,
+                0x262a31,
+            );
+        }
+        m.model = Mat4::IDENTITY;
+        m.kind = 0.;
+    }
+    pub fn render(
+        &self,
+        w: &World,
+        sim: &Sim,
+        m: &mut Mesh,
+        fx: &mut Mesh,
+        route: &[Vec2],
+        guidance: Option<&crate::maps::Guidance>,
+    ) {
         m.vs.clear();
         fx.vs.clear();
         m.model = Mat4::IDENTITY;
@@ -43,7 +130,8 @@ impl Frame {
         for p in &sim.smoke {
             let t = (p.age / p.life).clamp(0., 1.);
             let fade = (1. - t) * (1. - t);
-            let alpha = (t * 14.).min(1.) * fade * 0.68 * (1. - 0.25 * t);
+            let density = if p.engine { 0.38 } else { 0.68 };
+            let alpha = (t * 14.).min(1.) * fade * density * (1. - 0.25 * t);
             if alpha < 0.008 {
                 continue;
             }
@@ -65,10 +153,12 @@ impl Frame {
             }
         }
         for p in &sim.peds {
-            if let Some((base, _, _)) = w.lane_at(p.road, p.s)
+            let mut visual = *p;
+            visual.step(sim.ped_remainder());
+            if let Some((base, _, _)) = w.lane_at(visual.road, visual.s)
                 && base.distance_squared(self.car.pos) < 190. * 190.
             {
-                crate::ped::draw(m, w, p);
+                crate::ped::draw(m, w, &visual);
             }
         }
         if sim.race {
@@ -83,10 +173,27 @@ impl Frame {
         match self.mode {
             0 | 3 => {
                 let start = m.vs.len();
-                crate::coupe::draw(m, self.pose, self.car, self.paint, self.braking);
+                crate::vehicle::draw(
+                    m,
+                    self.pose,
+                    self.car,
+                    self.vehicle,
+                    self.paint,
+                    self.braking,
+                );
                 crate::coupe::deform(&mut m.vs[start..], self.pose, self.car.dents);
             }
-            _ => interior(m, self.pose, self.car, self.paint, self.mode == 1),
+            _ => interior(
+                m,
+                w,
+                self.pose,
+                self.car,
+                self.paint,
+                self.mode == 1,
+                self.vehicle,
+                route,
+                guidance,
+            ),
         }
     }
 }
@@ -107,11 +214,15 @@ pub fn camera(
     let v = c.speed.abs();
     let (eye, at, fov) = match mode {
         1 => {
-            let eye = point(vec3(-0.32, 1.23, 0.306));
-            (eye, eye + dir * 12. - Vec3::Y * 1.58, 70.)
+            let eye = point(vec3(-0.32, sim.vehicle.eye_height(), 0.306));
+            // Bias the view toward the centre display and driver cluster while
+            // keeping the road and horizon in frame on the left. Offsets are
+            // car-local so the framing stays fixed through corners.
+            let side = pose.transform_vector3(Vec3::X);
+            (eye, eye + dir * 12. + side * 1.55 - Vec3::Y * 2.40, 74.)
         }
         2 => {
-            let eye = point(vec3(0., 1.18, -0.68));
+            let eye = point(vec3(0., sim.vehicle.eye_height() - 0.09, -0.68));
             (eye, eye + dir * 12. - Vec3::Y * 1.49, 68.)
         }
         3 => (
@@ -151,6 +262,7 @@ pub fn camera(
         mode,
         paint,
         braking,
+        vehicle: sim.vehicle,
         moving: sim
             .traffic
             .iter()
@@ -330,292 +442,874 @@ fn body(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool, detail: bool)
     m.block(vec3(0., 0.72, 2.213), vec3(0.119, 0.052, 0.029), 0xbec9cf);
     m.model = Mat4::IDENTITY;
 }
-fn interior(m: &mut Mesh, pose: Mat4, c: Car, color: u32, cockpit: bool) {
+const DIGITS: [u8; 10] = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111];
+/// Seven-segment glyph drawn as raised geometry on a display face in the
+/// vehicle-local frame.
+#[allow(clippy::too_many_arguments)]
+fn seg7(
+    m: &mut Mesh,
+    pattern: u8,
+    origin: Vec3,
+    half_w: f32,
+    half_h: f32,
+    thickness: f32,
+    on: u32,
+    off: u32,
+) {
+    for (j, (x, y)) in [
+        (0., 1.),
+        (1., 0.5),
+        (1., -0.5),
+        (0., -1.),
+        (-1., -0.5),
+        (-1., 0.5),
+        (0., 0.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let size = if x == 0. {
+            vec3(half_w, thickness, 0.001)
+        } else {
+            vec3(thickness, half_h * 0.92, 0.001)
+        };
+        m.block(
+            origin + vec3(x * half_w, y * half_h, 0.),
+            size,
+            if pattern & (1 << j) != 0 { on } else { off },
+        );
+    }
+}
+/// Flat rectangle on the plane z under the current mesh model.
+#[allow(clippy::too_many_arguments)]
+fn flat_rect(m: &mut Mesh, x0: f32, y0: f32, x1: f32, y1: f32, z: f32, color: u32) {
+    m.quad(
+        vec3(x0, y0, z),
+        vec3(x1, y0, z),
+        vec3(x1, y1, z),
+        vec3(x0, y1, z),
+        color,
+    );
+}
+/// Flat line with a consistent in-plane thickness on the plane z.
+fn flat_line(m: &mut Mesh, a: Vec2, b: Vec2, z: f32, t: f32, color: u32) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1e-5 {
+        return;
+    }
+    let n = vec2(-d.y, d.x) / len * (t * 0.5);
+    m.quad(
+        vec3(a.x - n.x, a.y - n.y, z),
+        vec3(b.x - n.x, b.y - n.y, z),
+        vec3(b.x + n.x, b.y + n.y, z),
+        vec3(a.x + n.x, a.y + n.y, z),
+        color,
+    );
+}
+fn flat_frame(m: &mut Mesh, x0: f32, y0: f32, x1: f32, y1: f32, z: f32, t: f32, color: u32) {
+    flat_line(m, vec2(x0, y0), vec2(x1, y0), z, t, color);
+    flat_line(m, vec2(x1, y0), vec2(x1, y1), z, t, color);
+    flat_line(m, vec2(x1, y1), vec2(x0, y1), z, t, color);
+    flat_line(m, vec2(x0, y1), vec2(x0, y0), z, t, color);
+}
+/// Liang-Barsky clip of a 2D segment against an axis-aligned rectangle.
+fn clip_segment(a: Vec2, b: Vec2, lo: Vec2, hi: Vec2) -> Option<(Vec2, Vec2)> {
+    let d = b - a;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p, q) in [
+        (-d.x, a.x - lo.x),
+        (d.x, hi.x - a.x),
+        (-d.y, a.y - lo.y),
+        (d.y, hi.y - a.y),
+    ] {
+        if p.abs() < 1e-9 {
+            if q < 0. {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0. {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+fn dashboard(m: &mut Mesh) {
+    // Wraparound soft-touch dash pad: crests under the windshield, crowns
+    // gently over the driver display and rolls over into the leading lip.
+    let pad = |x: f32, t: f32| -> Vec3 {
+        let z = -0.985 + t * 0.60;
+        let shoulder = (x.abs() / 1.07).clamp(0., 1.).powi(4);
+        let crown = 1. - 0.085 * (x / 0.62).powi(2);
+        let crest = (t.clamp(0., 1.) * PI * 0.5).sin();
+        let lip = ((t - 0.82) / 0.18).clamp(0., 1.);
+        let y = 0.842 + 0.088 * crest * crown - 0.070 * shoulder - 0.030 * lip * lip;
+        vec3(x, y, z)
+    };
+    let nx = 40usize;
+    let nt = 9usize;
+    m.kind = LEATHER;
+    for ix in 0..nx {
+        let x0 = -1.07 + ix as f32 * 2.14 / nx as f32;
+        let x1 = -1.07 + (ix + 1) as f32 * 2.14 / nx as f32;
+        for iz in 0..nt {
+            let t0 = iz as f32 / nt as f32;
+            let t1 = (iz + 1) as f32 / nt as f32;
+            let tone = match iz {
+                0..=1 => 0x171c22,
+                i if i >= nt - 2 => 0x1e242c,
+                _ => 0x1a2028,
+            };
+            m.quad(pad(x0, t0), pad(x1, t0), pad(x1, t1), pad(x0, t1), tone);
+        }
+    }
+    // Front fascia sweeps from the pad lip down into the footwell.
+    for ix in 0..nx {
+        let x0 = -1.07 + ix as f32 * 2.14 / nx as f32;
+        let x1 = -1.07 + (ix + 1) as f32 * 2.14 / nx as f32;
+        let (a, b) = (pad(x0, 1.), pad(x1, 1.));
+        let (c, d) = (vec3(x1, 0.60, -0.355), vec3(x0, 0.60, -0.355));
+        m.quad(a, b, c, d, 0x20262e);
+    }
+    // Twin stitch rows along the front edge of the soft-touch pad.
+    m.kind = DARK;
+    for i in 0..76 {
+        let x = -1.035 + i as f32 * 2.07 / 75.;
+        let p = pad(x, 0.955);
+        m.beam(p, p + vec3(0.009, 0.0006, 0.0), 0.0008, 0.0016, 0x8f7f6a);
+        let q = pad(x, 0.905);
+        m.beam(q, q + vec3(0.009, 0.0006, 0.0), 0.0008, 0.0016, 0x6f6354);
+    }
+    // Recessed full-width vent slit with slats and satin metal vanes.
+    m.kind = DARK;
+    m.block(vec3(0., 0.884, -0.357), vec3(1.92, 0.012, 0.010), 0x05080b);
+    for dy in [-0.0025f32, 0.0025] {
+        m.block(
+            vec3(0., 0.884 + dy, -0.350),
+            vec3(1.88, 0.0016, 0.006),
+            0x2b333b,
+        );
+    }
+    m.kind = METAL;
+    for x in [-0.62f32, 0.0, 0.62] {
+        m.block(vec3(x, 0.884, -0.346), vec3(0.045, 0.006, 0.006), 0x7d858a);
+    }
+    // Open-pore wood trim band with metal inlays and an ambient light line.
+    m.kind = LEATHER;
+    m.beam(
+        vec3(-1.045, 0.842, -0.359),
+        vec3(1.045, 0.842, -0.359),
+        0.014,
+        0.040,
+        0x6b472e,
+    );
+    m.kind = METAL;
+    for y in [0.8235f32, 0.8605] {
+        m.beam(
+            vec3(-1.045, y, -0.3545),
+            vec3(1.045, y, -0.3545),
+            0.006,
+            0.0022,
+            0x8b9296,
+        );
+    }
+    m.kind = LIGHT;
+    m.beam(
+        vec3(-1.04, 0.869, -0.363),
+        vec3(1.04, 0.869, -0.363),
+        0.004,
+        0.0035,
+        0x4a9fbd,
+    );
+    // Glovebox lid seam, latch and dashboard convenience hooks.
+    m.kind = DARK;
+    for y in [0.615, 0.818] {
+        m.beam(
+            vec3(0.44, y, -0.349),
+            vec3(1.015, y, -0.349),
+            0.0018,
+            0.0018,
+            0x0c1015,
+        );
+    }
+    for x in [0.44, 1.015] {
+        m.beam(
+            vec3(x, 0.616, -0.349),
+            vec3(x, 0.817, -0.349),
+            0.0018,
+            0.0018,
+            0x0c1015,
+        );
+    }
+    m.kind = METAL;
+    m.block(
+        vec3(0.73, 0.789, -0.346),
+        vec3(0.060, 0.011, 0.008),
+        0x8a9297,
+    );
+    // Slim centre stack rising from the tunnel toward the floating display.
+    m.kind = LEATHER;
+    m.beam(
+        vec3(0.04, 0.612, -0.305),
+        vec3(0.04, 0.782, -0.333),
+        0.30,
+        0.030,
+        0x1c222a,
+    );
+    m.kind = DARK;
+    m.beam(
+        vec3(0.04, 0.612, -0.290),
+        vec3(0.04, 0.782, -0.318),
+        0.27,
+        0.006,
+        0x0b1015,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interior(
+    m: &mut Mesh,
+    w: &World,
+    pose: Mat4,
+    c: Car,
+    color: u32,
+    cockpit: bool,
+    vehicle: Vehicle,
+    route: &[Vec2],
+    guidance: Option<&crate::maps::Guidance>,
+) {
     m.model = pose;
     m.kind = PAINT;
     let start = m.vs.len();
-    crate::coupe::hood(m, color);
+    if vehicle.base() == Vehicle::Coupe {
+        crate::coupe::hood(m, color);
+    } else {
+        crate::vehicle::hood(m, vehicle.base(), color);
+    }
     crate::coupe::deform(&mut m.vs[start..], pose, c.dents);
     if !cockpit {
         return;
     }
-    m.kind = LEATHER;
-    m.block(vec3(0., 0.66, -0.65), vec3(2.24, 0.48, 0.69), 0x232a33);
-    m.block(vec3(0., 0.893, -0.633), vec3(2.2, 0.04, 0.678), 0x2c343f);
-    // Contrast stitching along the top pad and a glovebox seam on the front.
-    m.kind = DARK;
-    for i in 0..44 {
-        let x = -0.97 + i as f32 * 0.045;
-        m.block(vec3(x, 0.9145, -0.38), vec3(0.014, 0.002, 0.0025), 0xbfb49a);
-    }
-    for y in [0.56, 0.79] {
-        m.block(vec3(0.735, y, -0.303), vec3(0.57, 0.004, 0.004), 0x0d1116);
-    }
-    for x in [0.455, 1.015] {
-        m.block(vec3(x, 0.675, -0.303), vec3(0.004, 0.23, 0.004), 0x0d1116);
-    }
-    m.kind = METAL;
-    m.block(vec3(0., 0.809, -0.302), vec3(2.21, 0.008, 0.04), 0xc2571f);
-    m.block(
-        vec3(-0.32, 0.926, -0.482),
-        vec3(0.484, 0.118, 0.327),
-        0x111a24,
-    );
+    dashboard(m);
+
+    // ---- header, pillars, sun visors and mirror ----
     m.kind = LEATHER;
     for s in [-1., 1.] {
         m.beam(
-            vec3(1.06 * s, 0.731, -0.68),
-            vec3(0.84 * s, 1.54, -0.06),
+            vec3(1.035 * s, 0.734, -0.70),
+            vec3(0.845 * s, 1.55, -0.08),
+            0.042,
+            0.036,
+            0x171c23,
+        );
+        m.beam(
+            vec3(0.40 * s, 1.535, -0.38),
+            vec3(0.83 * s, 1.52, -0.34),
             0.055,
-            0.05,
-            0x1c2129,
+            0.022,
+            0x20252c,
         );
     }
-    // Header panel and rear-view mirror. The mirror face is glass (kind 5),
-    // so the trace reflects the traffic/road behind.
-    m.block(vec3(0., 1.52, -0.48), vec3(1.75, 0.07, 0.14), 0x232b35);
     m.kind = DARK;
-    m.block(vec3(0., 1.37, -0.42), vec3(0.04, 0.26, 0.025), 0x14181e);
-    m.model = pose * Mat4::from_translation(vec3(0., 1.205, -0.41)) * Mat4::from_rotation_x(-0.12);
-    m.block(Vec3::ZERO, vec3(0.30, 0.105, 0.028), 0x10141a);
+    m.block(vec3(0., 1.575, -0.56), vec3(1.62, 0.026, 0.075), 0x1b2027);
+    m.block(vec3(0., 1.47, -0.53), vec3(0.022, 0.14, 0.018), 0x12161c);
+    m.model = pose * Mat4::from_translation(vec3(0., 1.395, -0.525)) * Mat4::from_rotation_x(-0.14);
+    m.kind = DARK;
+    m.block(Vec3::ZERO, vec3(0.265, 0.082, 0.022), 0x0c1015);
     m.kind = GLASS;
     m.quad(
-        vec3(-0.135, -0.04, 0.016),
-        vec3(0.135, -0.04, 0.016),
-        vec3(0.135, 0.04, 0.016),
-        vec3(-0.135, 0.04, 0.016),
+        vec3(-0.119, -0.031, 0.0125),
+        vec3(0.119, -0.031, 0.0125),
+        vec3(0.119, 0.031, 0.0125),
+        vec3(-0.119, 0.031, 0.0125),
         0x11161c,
     );
     m.model = pose;
-    m.kind = DARK;
-    // Recessed instrument binnacle, brushed rings and illuminated needles.
-    m.kind = LEATHER;
+
+    // ---- frameless digital driver display ----
+    let (cx, cy, cz) = (-0.30f32, 0.945f32, -0.330f32);
+    m.kind = METAL;
     m.block(
-        vec3(-0.32, 0.912, -0.312),
-        vec3(0.414, 0.167, 0.058),
-        0x11161d,
+        vec3(cx, cy, cz - 0.014),
+        vec3(0.386, 0.104, 0.006),
+        0x3b444c,
     );
     m.kind = DARK;
-    for side in [-1., 1.] {
-        let p = vec3(-0.32 + side * 0.108, 0.919, -0.276);
-        m.model = pose * Mat4::from_translation(p) * Mat4::from_rotation_y(-FRAC_PI_2);
-        m.disc(Vec3::ZERO, 0.073, 0.01, 0x838990);
-        m.disc(vec3(0.005, 0., 0.), 0.07, 0.008, 0x13161a);
-        m.model = pose * Mat4::from_translation(p + Vec3::Z * 0.012);
-        let dial = |f: f32| {
-            let a = (f - 0.5) * 4.78;
-            vec3(a.sin(), a.cos(), 0.)
-        };
-        for j in 0..=40 {
-            let frac = j as f32 / 40.;
-            let d = dial(frac);
-            let big = j % 5 == 0;
-            let color = if side < 0. && j >= 33 {
-                0xff4121
-            } else if big {
-                0xf5f3e5
-            } else {
-                0x7f95a6
-            };
-            m.beam(
-                d * 0.063,
-                d * if big { 0.052 } else { 0.058 },
-                0.0018,
-                if big { 0.0034 } else { 0.0017 },
-                color,
-            );
-            if j < 40 {
-                m.beam(d * 0.066, dial(frac + 0.025) * 0.066, 0.0016, 0.001, color);
-            }
-        }
-        m.kind = LIGHT;
-        let pointer = if side < 0. {
-            c.rpm() / 8000.
-        } else {
-            c.speed.abs() * 3.6 / 260.
-        };
-        m.beam(
-            Vec3::Z * 0.002,
-            dial(pointer) * 0.055 + Vec3::Z * 0.002,
-            0.0028,
-            0.0028,
-            0xff2918,
+    m.block(vec3(cx, cy, cz), vec3(0.418, 0.124, 0.020), 0x090c11);
+    m.block(
+        vec3(cx, cy, cz + 0.0115),
+        vec3(0.398, 0.106, 0.003),
+        0x070d13,
+    );
+    let face = cz + 0.0138;
+    m.kind = LIGHT;
+    let gear = if c.rev {
+        0x52u8
+    } else if c.neutral {
+        0x54
+    } else {
+        0x5e
+    };
+    seg7(
+        m,
+        gear,
+        vec3(cx - 0.170, cy + 0.019, face),
+        0.010,
+        0.022,
+        0.0036,
+        0xeaf6fd,
+        0x14232d,
+    );
+    for k in 0..4 {
+        let on = k == 3 && !c.rev && !c.neutral || k == 0 && c.rev;
+        m.block(
+            vec3(cx - 0.170 + (k as f32 - 1.5) * 0.0062, cy - 0.013, face),
+            vec3(0.0032, 0.0018, 0.001),
+            if on { 0x63e6ff } else { 0x23343f },
         );
-        m.kind = DARK;
-        m.block(Vec3::Z * 0.003, Vec3::splat(0.01), 0x878984);
-        m.model = pose;
-        // Horizontal air vents with individual slats.
-        let x = -0.32 + side * 0.415;
-        m.block(vec3(x, 0.82, -0.298), vec3(0.235, 0.113, 0.03), 0x0a1013);
-        for i in 0..6 {
-            m.block(
-                vec3(x, 0.777 + i as f32 * 0.017, -0.275),
-                vec3(0.214, 0.005, 0.019),
-                0x4a525a,
-            );
-        }
-        m.block(vec3(x, 0.824, -0.261), vec3(0.045, 0.009, 0.019), 0x818488);
     }
     let speed = (c.speed.abs() * 3.6).round() as usize;
-    for i in 0..3 {
-        let digit = (speed / [100, 10, 1][i]) % 10;
-        let pattern = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111][digit];
-        let origin = vec3(-0.34 + 0.02 * i as f32, 0.927, -0.267);
-        for (j, (x, y)) in [
-            (0., 1.),
-            (1., 0.5),
-            (1., -0.5),
-            (0., -1.),
-            (-1., -0.5),
-            (-1., 0.5),
-            (0., 0.),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let size = if x == 0. {
-                vec3(0.013, 0.0024, 0.001)
-            } else {
-                vec3(0.0024, 0.013, 0.001)
-            };
-            m.block(
-                origin + vec3(x * 0.007, y * 0.014, 0.),
-                size,
-                if pattern & (1 << j) != 0 {
-                    0xeaf6fd
-                } else {
-                    0x14232c
-                },
-            );
-        }
+    let digits = if speed >= 100 {
+        3
+    } else if speed >= 10 {
+        2
+    } else {
+        1
+    };
+    for i in 0..digits {
+        let d = (speed / [1, 10, 100][i]) % 10;
+        let x = cx + 0.022 - i as f32 * 0.040;
+        seg7(
+            m,
+            DIGITS[d],
+            vec3(x, cy + 0.004, face),
+            0.0115,
+            0.025,
+            0.0040,
+            0xeaf6fd,
+            0x14232d,
+        );
     }
-    // Centre touchscreen with climate controls below it. The speed fraction
-    // is packed into the red channel of the screen vertex colour.
-    m.model =
-        pose * Mat4::from_translation(vec3(0.04, 0.855, -0.30)) * Mat4::from_rotation_x(-0.22);
+    // Range bar (top) and live power meter (bottom).
+    let (bx0, bx1) = (cx + 0.062, cx + 0.150);
+    let by = cy + 0.032;
+    m.block(
+        vec3((bx0 + bx1) * 0.5, by, face),
+        vec3(bx1 - bx0, 0.011, 0.001),
+        0x15212b,
+    );
+    let charge = 0.78f32;
+    m.block(
+        vec3(bx0 + (bx1 - bx0) * charge * 0.5, by, face),
+        vec3((bx1 - bx0) * charge, 0.008, 0.001),
+        0x55dba6,
+    );
+    m.block(
+        vec3(bx1 + 0.003, by, face),
+        vec3(0.004, 0.006, 0.001),
+        0x55dba6,
+    );
+    let py = cy - 0.002;
+    m.block(
+        vec3((bx0 + bx1) * 0.5, py, face),
+        vec3(bx1 - bx0, 0.007, 0.001),
+        0x13202a,
+    );
+    let load = (c.rpm() / 7000.).clamp(0.05, 1.);
+    let mid = (bx0 + bx1) * 0.5;
+    let half = (bx1 - bx0) * 0.5 - 0.004;
+    m.block(
+        vec3(mid + half * load * 0.5, py, face),
+        vec3(half * load, 0.0046, 0.001),
+        0x46bdf2,
+    );
+    m.block(vec3(mid, py, face), vec3(0.0014, 0.008, 0.001), 0x89a3b4);
+    for s in [-1f32, 1.] {
+        let tx = cx + s * 0.185;
+        let ty = cy + 0.040;
+        let tone = 0x1f4037;
+        flat_line(
+            m,
+            vec2(tx - s * 0.009, ty),
+            vec2(tx + s * 0.006, ty + 0.007),
+            face,
+            0.0024,
+            tone,
+        );
+        flat_line(
+            m,
+            vec2(tx - s * 0.009, ty),
+            vec2(tx + s * 0.006, ty - 0.007),
+            face,
+            0.0024,
+            tone,
+        );
+    }
+
+    // ---- floating centre touchscreen ----
+    let (sx, sy, sz) = (0.04f32, 0.94f32, -0.300f32);
+    let (sw, sh) = (0.60f32, 0.375f32);
+    let screen_pose =
+        pose * Mat4::from_translation(vec3(sx, sy, sz)) * Mat4::from_rotation_x(-0.12);
+    m.model = pose;
+    // Pedestal reaching back to the centre stack.
     m.kind = DARK;
-    m.block(Vec3::ZERO, vec3(0.33, 0.20, 0.025), 0x0d1218);
+    m.block(
+        vec3(sx, sy - 0.176, sz - 0.050),
+        vec3(0.15, 0.11, 0.026),
+        0x11161c,
+    );
+    m.block(
+        vec3(sx, sy - 0.214, sz - 0.040),
+        vec3(0.22, 0.014, 0.085),
+        0x181e25,
+    );
+    m.model = screen_pose;
+    // Satin metal back shell, slim gloss-black bezel and the emissive pane.
+    m.kind = METAL;
+    m.block(
+        vec3(0., 0., -0.010),
+        vec3(sw + 0.006, sh + 0.006, 0.010),
+        0x2b343d,
+    );
+    m.kind = DARK;
+    m.block(
+        vec3(0., 0., 0.),
+        vec3(sw + 0.024, sh + 0.024, 0.012),
+        0x070a0e,
+    );
     m.kind = SCREEN;
     let sf = ((c.speed.abs() / 55.).clamp(0., 1.) * 255.) as u32;
+    const ZFACE: f32 = 0.0065;
     m.quad(
-        vec3(-0.145, -0.082, 0.014),
-        vec3(0.145, -0.082, 0.014),
-        vec3(0.145, 0.082, 0.014),
-        vec3(-0.145, 0.082, 0.014),
+        vec3(-sw * 0.5, -sh * 0.5, ZFACE),
+        vec3(sw * 0.5, -sh * 0.5, ZFACE),
+        vec3(sw * 0.5, sh * 0.5, ZFACE),
+        vec3(-sw * 0.5, sh * 0.5, ZFACE),
         (sf << 16) | (0xff << 8) | 0xd9,
     );
     m.map_quad(0., 1., 0., 1.);
-    m.model = pose;
-    m.kind = METAL;
-    m.block(vec3(0.04, 0.72, -0.29), vec3(0.36, 0.016, 0.02), 0x8a929c);
-    m.kind = DARK;
-    for i in -1..=1 {
-        m.block(
-            vec3(0.04 + i as f32 * 0.095, 0.687, -0.285),
-            vec3(0.055, 0.03, 0.015),
-            0x11161d,
+
+    // Screen UI is real geometry so it stays crisp in the desktop cockpit
+    // and in the headset. Everything below lives on the display plane.
+    m.kind = LIGHT;
+    let (px0, px1) = (0.040f32, 0.290f32);
+    let (py0, py1) = (-0.152f32, 0.152f32);
+    flat_rect(m, px0, py0, px1, py1, 0.0070, 0x0a141d);
+    for i in 0..=6 {
+        let x = px0 + (px1 - px0) * i as f32 / 6.;
+        flat_line(
+            m,
+            vec2(x, py0 + 0.004),
+            vec2(x, py1 - 0.004),
+            0.0074,
+            0.0005,
+            0x13222d,
+        );
+        let y = py0 + (py1 - py0) * i as f32 / 6.;
+        flat_line(
+            m,
+            vec2(px0 + 0.004, y),
+            vec2(px1 - 0.004, y),
+            0.0074,
+            0.0005,
+            0x13222d,
         );
     }
-    m.kind = METAL;
-    m.block(
-        vec3(0.04, 0.687, -0.276),
-        vec3(0.30, 0.004, 0.004),
-        0xb9c0c7,
+    flat_frame(m, px0, py0, px1, py1, 0.0076, 0.0011, 0x1e3d4f);
+    // Heading-up local map centred just ahead of the car.
+    let map_center = vec2((px0 + px1) * 0.5, -0.006);
+    let scale = 0.00078f32;
+    let heading = fwd(c.yaw);
+    let rightv = right(heading);
+    let project = |p: Vec2| -> Vec2 {
+        let rel = p - c.pos;
+        map_center + vec2(rel.dot(rightv), rel.dot(heading)) * scale
+    };
+    let map_lo = vec2(px0 + 0.004, py0 + 0.004);
+    let map_hi = vec2(px1 - 0.004, py1 - 0.004);
+    let mut count = 0;
+    for road in &w.seg {
+        if count >= 520 {
+            break;
+        }
+        if road.closest(c.pos).distance_squared(c.pos) > 195. * 195. {
+            continue;
+        }
+        let (a, b) = (project(road.a), project(road.b));
+        let Some((a, b)) = clip_segment(a, b, map_lo, map_hi) else {
+            continue;
+        };
+        let (t, color) = if road.width > 8. {
+            (0.0020, 0x4f7489)
+        } else if road.width > 5. {
+            (0.0015, 0x36576b)
+        } else {
+            (0.0010, 0x253f50)
+        };
+        flat_line(m, a, b, 0.0080, t, color);
+        count += 1;
+    }
+    // Active route casing and core, clipped to the map viewport.
+    for pair in route.windows(2) {
+        let (a, b) = (project(pair[0]), project(pair[1]));
+        if let Some((a, b)) = clip_segment(a, b, map_lo, map_hi) {
+            flat_line(m, a, b, 0.0084, 0.0062, 0x0b3033);
+            flat_line(m, a, b, 0.0088, 0.0034, 0x3df0c4);
+        }
+    }
+    if let Some(dest) = route.last() {
+        let p = project(*dest);
+        if p.x > map_lo.x + 0.008
+            && p.x < map_hi.x - 0.008
+            && p.y > map_lo.y + 0.008
+            && p.y < map_hi.y - 0.008
+        {
+            let d = 0.0105;
+            m.quad(
+                vec3(p.x, p.y + d, 0.0090),
+                vec3(p.x + d, p.y, 0.0090),
+                vec3(p.x, p.y - d, 0.0090),
+                vec3(p.x - d, p.y, 0.0090),
+                0x1a2a30,
+            );
+            let d = 0.0072;
+            m.quad(
+                vec3(p.x, p.y + d, 0.0094),
+                vec3(p.x + d, p.y, 0.0094),
+                vec3(p.x, p.y - d, 0.0094),
+                vec3(p.x - d, p.y, 0.0094),
+                0xffbe55,
+            );
+        }
+    }
+    // Car marker: dark halo and a cyan navigation chevron at map centre.
+    let (mx, my) = (map_center.x, map_center.y);
+    m.tri(
+        vec3(mx, my + 0.022, 0.0090),
+        vec3(mx - 0.014, my - 0.014, 0.0090),
+        vec3(mx + 0.014, my - 0.014, 0.0090),
+        0x061119,
     );
-    m.model *= Mat4::from_translation(vec3(-0.32, 0.867, -0.186))
+    m.tri(
+        vec3(mx, my + 0.016, 0.0094),
+        vec3(mx - 0.010, my - 0.010, 0.0094),
+        vec3(mx, my - 0.003, 0.0094),
+        0x6ff2ff,
+    );
+    m.tri(
+        vec3(mx, my + 0.016, 0.0094),
+        vec3(mx, my - 0.003, 0.0094),
+        vec3(mx + 0.010, my - 0.010, 0.0094),
+        0x6ff2ff,
+    );
+    if let Some(g) = guidance {
+        // Maneuver card in the top-left corner of the map.
+        let (kx0, ky0, kx1, ky1) = (px0 + 0.007, py1 - 0.068, px0 + 0.068, py1 - 0.007);
+        flat_rect(m, kx0, ky0, kx1, ky1, 0.0096, 0x0d2733);
+        flat_frame(m, kx0, ky0, kx1, ky1, 0.0098, 0.0012, 0x2a6a82);
+        let cc = vec2((kx0 + kx1) * 0.5, (ky0 + ky1) * 0.5);
+        let color = if g.off_route { 0xffb653 } else { 0x58efbf };
+        let z = 0.0102;
+        match g.direction {
+            crate::maps::Turn::Left | crate::maps::Turn::Right => {
+                let s = if g.direction == crate::maps::Turn::Left {
+                    -1.
+                } else {
+                    1.
+                };
+                let stem = cc + vec2(-s * 0.011, -0.020);
+                let elbow = cc + vec2(-s * 0.011, 0.008);
+                let tip = cc + vec2(s * 0.014, 0.008);
+                flat_line(m, stem, elbow, z, 0.0046, color);
+                flat_line(m, elbow, tip, z, 0.0046, color);
+                flat_line(m, tip, tip + vec2(-s * 0.012, 0.013), z, 0.0046, color);
+                flat_line(m, tip, tip + vec2(-s * 0.012, -0.013), z, 0.0046, color);
+            }
+            crate::maps::Turn::Arrive => {
+                flat_line(
+                    m,
+                    cc + vec2(0., -0.020),
+                    cc + vec2(0., 0.004),
+                    z,
+                    0.0046,
+                    color,
+                );
+                flat_line(
+                    m,
+                    cc + vec2(-0.010, -0.006),
+                    cc + vec2(0.010, -0.006),
+                    z,
+                    0.0046,
+                    color,
+                );
+                flat_line(
+                    m,
+                    cc + vec2(0., 0.004),
+                    cc + vec2(-0.010, -0.006),
+                    z,
+                    0.0046,
+                    color,
+                );
+                flat_line(
+                    m,
+                    cc + vec2(0., 0.004),
+                    cc + vec2(0.010, -0.006),
+                    z,
+                    0.0046,
+                    color,
+                );
+            }
+            _ => {
+                flat_line(
+                    m,
+                    cc + vec2(0., -0.020),
+                    cc + vec2(0., 0.019),
+                    z,
+                    0.0046,
+                    color,
+                );
+                flat_line(
+                    m,
+                    cc + vec2(0., 0.019),
+                    cc + vec2(-0.012, 0.006),
+                    z,
+                    0.0046,
+                    color,
+                );
+                flat_line(
+                    m,
+                    cc + vec2(0., 0.019),
+                    cc + vec2(0.012, 0.006),
+                    z,
+                    0.0046,
+                    color,
+                );
+            }
+        }
+    }
+    // Status strip: V15 wordmark (left) and signal / battery glyphs (right).
+    let zt = 0.0096;
+    let mark = |m: &mut Mesh, pts: &[(f32, f32)], color: u32| {
+        for pair in pts.windows(2) {
+            flat_line(
+                m,
+                vec2(pair[0].0, pair[0].1),
+                vec2(pair[1].0, pair[1].1),
+                zt,
+                0.0024,
+                color,
+            );
+        }
+    };
+    let cyan = 0x68dbec;
+    mark(
+        m,
+        &[(-0.280, 0.181), (-0.270, 0.172), (-0.260, 0.181)],
+        cyan,
+    );
+    mark(
+        m,
+        &[(-0.252, 0.176), (-0.245, 0.181), (-0.245, 0.167)],
+        0xd6e8f2,
+    );
+    mark(
+        m,
+        &[
+            (-0.211, 0.181),
+            (-0.229, 0.181),
+            (-0.229, 0.174),
+            (-0.211, 0.174),
+            (-0.211, 0.167),
+            (-0.229, 0.167),
+        ],
+        0xd6e8f2,
+    );
+    for i in 0..4 {
+        let h = 0.003 + i as f32 * 0.002;
+        flat_rect(
+            m,
+            0.232 + i as f32 * 0.006,
+            0.173,
+            0.235 + i as f32 * 0.006,
+            0.173 + h,
+            zt,
+            0x6f8ea1,
+        );
+    }
+    flat_frame(m, 0.262, 0.173, 0.286, 0.182, zt, 0.0012, 0x7d9aab);
+    flat_rect(m, 0.264, 0.175, 0.280, 0.180, zt, 0x7fe0b0);
+    flat_rect(m, 0.2865, 0.1755, 0.289, 0.1795, zt, 0x7fe0b0);
+
+    // ---- steering column and wheel ----
+    m.model = pose;
+    m.kind = DARK;
+    m.block(
+        vec3(-0.32, 0.862, -0.11),
+        vec3(0.105, 0.095, 0.15),
+        0x12161c,
+    );
+    m.model = pose
+        * Mat4::from_translation(vec3(-0.32, 0.884, -0.186))
         * Mat4::from_rotation_x(-0.31)
         * Mat4::from_rotation_z(-c.turn * PI * 2.5);
     m.kind = LEATHER;
+    let rim = 0.170f32;
+    let p = |i: i32| {
+        let a = i as f32 * TAU / 64.;
+        vec3(a.sin(), a.cos(), 0.) * rim
+    };
     for j in 0..64 {
-        let p = |i: i32| {
-            let a = i as f32 * TAU / 64.;
-            vec3(a.sin(), a.cos(), 0.) * 0.184
+        let col = if j == 0 || j == 63 {
+            0xe8773f
+        } else {
+            0x14181e
         };
+        m.beam(p(j), p(j + 1), 0.022, 0.024, col);
+    }
+    // Three-spoke layout with a round hub and satin metal controls.
+    for s in [-1f32, 1.] {
+        m.kind = LEATHER;
         m.beam(
-            p(j),
-            p(j + 1),
-            0.029,
-            0.029,
-            if j == 0 || j == 63 {
-                0xf37e42
-            } else {
-                0x14171d
-            },
+            vec3(s * 0.058, -0.004, 0.002),
+            vec3(s * 0.160, -0.002, 0.0),
+            0.030,
+            0.022,
+            0x20262d,
+        );
+        m.kind = METAL;
+        m.block(
+            vec3(s * 0.038, 0.004, 0.036),
+            vec3(0.009, 0.028, 0.008),
+            0x8d949a,
+        );
+        m.kind = DARK;
+        m.block(
+            vec3(s * 0.024, -0.020, 0.035),
+            vec3(0.018, 0.012, 0.008),
+            0x2b323a,
         );
     }
-    m.block(Vec3::ZERO, vec3(0.348, 0.036, 0.038), 0x323943);
-    for side in [-1., 1.] {
-        m.block(
-            vec3(side * 0.102, 0., 0.018),
-            vec3(0.06, 0.052, 0.015),
-            0x1b2429,
-        );
-        for i in 0..3 {
-            m.block(
-                vec3(side * (0.082 + i as f32 * 0.018), 0., 0.029),
-                vec3(0.012, 0.012, 0.008),
-                0x858989,
-            );
-        }
-        m.block(
-            vec3(side * 0.139, 0.023, -0.049),
-            vec3(0.029, 0.134, 0.017),
-            0x5a636c,
-        );
-    }
-    m.block(vec3(0., -0.1, 0.), vec3(0.043, 0.16, 0.033), 0x383c42);
-    m.block(Vec3::ZERO, vec3(0.124, 0.114, 0.061), 0x222732);
-    m.block(vec3(0., 0., 0.032), vec3(0.043, 0.011, 0.006), 0xf68149);
-    // Centre tunnel with gear lever/boot, handbrake, pedals and door cards.
-    m.model = pose;
     m.kind = LEATHER;
-    m.block(vec3(0.03, 0.42, 0.14), vec3(0.30, 0.30, 0.95), 0x1e242e);
-    m.block(vec3(0.03, 0.575, 0.04), vec3(0.26, 0.03, 0.55), 0x272f39);
-    m.model = pose * Mat4::from_translation(vec3(0.03, 0.585, -0.04));
+    m.beam(
+        vec3(0., -0.056, 0.002),
+        vec3(0., -0.160, 0.0),
+        0.028,
+        0.022,
+        0x20262d,
+    );
+    m.model *= Mat4::from_rotation_y(-FRAC_PI_2);
     m.kind = DARK;
-    m.cone(Vec3::ZERO, 0.05, 0.016, 0.10, 10, 0x14181e);
+    m.disc(Vec3::ZERO, 0.064, 0.056, 0x1c2128);
     m.kind = METAL;
-    m.beam(
-        vec3(0., 0.07, 0.),
-        vec3(0., 0.16, 0.05),
-        0.016,
-        0.014,
-        0x3a4149,
+    m.disc(Vec3::X * 0.026, 0.030, 0.010, 0x4b545c);
+    m.model = pose
+        * Mat4::from_translation(vec3(-0.32, 0.884, -0.186))
+        * Mat4::from_rotation_x(-0.31)
+        * Mat4::from_rotation_z(-c.turn * PI * 2.5);
+    m.kind = METAL;
+    flat_line(
+        m,
+        vec2(-0.016, 0.0),
+        vec2(0.016, 0.0),
+        0.0315,
+        0.0042,
+        0x9aa2ab,
     );
-    m.kind = DARK;
-    m.block(vec3(0., 0.175, 0.055), vec3(0.052, 0.045, 0.052), 0x1a1e24);
+    flat_line(
+        m,
+        vec2(0.0, 0.0),
+        vec2(0.0, -0.022),
+        0.0315,
+        0.0042,
+        0x9aa2ab,
+    );
     m.model = pose;
+
+    // ---- centre tunnel: wireless pad, cupholders, armrest ----
     m.kind = LEATHER;
-    m.beam(
-        vec3(0.21, 0.56, 0.30),
-        vec3(0.21, 0.635, 0.12),
-        0.024,
-        0.02,
-        0x14181e,
+    m.block(vec3(0.03, 0.42, 0.14), vec3(0.30, 0.30, 0.95), 0x1b2028);
+    m.block(vec3(0.03, 0.582, 0.10), vec3(0.31, 0.04, 0.98), 0x232a33);
+    m.kind = METAL;
+    for s in [-1f32, 1.] {
+        m.beam(
+            vec3(0.03 + s * 0.155, 0.598, -0.34),
+            vec3(0.03 + s * 0.155, 0.598, 0.56),
+            0.005,
+            0.004,
+            0x7b848a,
+        );
+    }
+    // Wireless charging tray with a small charge indicator.
+    m.kind = DARK;
+    m.block(vec3(0.03, 0.604, -0.185), vec3(0.20, 0.008, 0.20), 0x0c1116);
+    m.kind = LIGHT;
+    m.block(
+        vec3(0.03, 0.609, -0.275),
+        vec3(0.022, 0.002, 0.004),
+        0x53dba6,
     );
-    for (x, w, h) in [
+    // Twin cupholders with satin rings.
+    for z in [0.03f32, 0.145] {
+        m.kind = METAL;
+        m.disc(vec3(0.03, 0.606, z), 0.046, 0.008, 0x6b7479);
+        m.kind = DARK;
+        m.disc(vec3(0.03, 0.6095, z), 0.039, 0.008, 0x080c10);
+    }
+    // Centre armrest lid with stitched edges.
+    m.kind = LEATHER;
+    m.block(vec3(0.03, 0.614, 0.40), vec3(0.27, 0.055, 0.30), 0x20262e);
+    m.kind = DARK;
+    for z in [0.275f32, 0.525] {
+        m.beam(
+            vec3(-0.095, 0.643, z),
+            vec3(0.155, 0.643, z),
+            0.0018,
+            0.0018,
+            0x786a59,
+        );
+    }
+    // ----
+    for (x, wide, high) in [
         (-0.50, 0.075, 0.13),
         (-0.375, 0.075, 0.13),
         (-0.235, 0.05, 0.17),
     ] {
         m.model = pose * Mat4::from_translation(vec3(x, 0.19, -1.0)) * Mat4::from_rotation_x(-0.5);
         m.kind = METAL;
-        m.block(Vec3::ZERO, vec3(w, h, 0.012), 0x9aa2ab);
+        m.block(Vec3::ZERO, vec3(wide, high, 0.012), 0x9aa2ab);
         m.kind = DARK;
-        m.block(vec3(0., 0., 0.01), vec3(w * 0.7, h * 0.75, 0.006), 0x15181c);
+        m.block(
+            vec3(0., 0., 0.01),
+            vec3(wide * 0.7, high * 0.75, 0.006),
+            0x15181c,
+        );
     }
     m.model = pose;
-    for s in [-1., 1.] {
+    for s in [-1f32, 1.] {
         m.kind = LEATHER;
         m.block(
             vec3(s * 1.02, 0.52, -0.05),
             vec3(0.07, 0.55, 1.15),
-            0x20262f,
+            0x1c222a,
         );
-        m.block(vec3(s * 0.99, 0.63, 0.05), vec3(0.10, 0.05, 0.55), 0x2a323d);
+        m.block(
+            vec3(s * 0.99, 0.635, 0.05),
+            vec3(0.10, 0.05, 0.62),
+            0x2a323d,
+        );
         m.kind = METAL;
         m.block(
-            vec3(s * 0.97, 0.75, -0.35),
+            vec3(s * 0.97, 0.755, -0.35),
             vec3(0.03, 0.025, 0.14),
             0x9aa2ab,
         );
@@ -625,6 +1319,31 @@ fn interior(m: &mut Mesh, pose: Mat4, c: Car, color: u32, cockpit: bool) {
             vec3(0.02, 0.16, 0.20),
             0x11151a,
         );
+        m.kind = LIGHT;
+        m.beam(
+            vec3(s * 0.978, 0.70, -0.50),
+            vec3(s * 0.978, 0.70, 0.40),
+            0.004,
+            0.003,
+            0x3d7f97,
+        );
     }
     m.model = pose;
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn route_map_lines_clip_to_the_panel() {
+        let lo = vec2(0., 0.);
+        let hi = vec2(1., 1.);
+        // Fully inside is unchanged.
+        let (a, b) = clip_segment(vec2(0.2, 0.3), vec2(0.8, 0.7), lo, hi).unwrap();
+        assert!((a - vec2(0.2, 0.3)).length() < 1e-6 && (b - vec2(0.8, 0.7)).length() < 1e-6);
+        // Crossing from outside is trimmed to the border, not dropped.
+        let (a, b) = clip_segment(vec2(-1., 0.5), vec2(2., 0.5), lo, hi).unwrap();
+        assert!((a - vec2(0., 0.5)).length() < 1e-6 && (b - vec2(1., 0.5)).length() < 1e-6);
+        // A line that misses the panel entirely is rejected.
+        assert!(clip_segment(vec2(-2., 2.), vec2(2., 2.), lo, hi).is_none());
+    }
 }

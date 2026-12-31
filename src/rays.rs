@@ -46,14 +46,11 @@ pub fn build(vertices: &[Vertex]) -> Vec<Texel> {
     pack(vertices, false)
 }
 pub fn coupe() -> Vec<Texel> {
+    vehicle(crate::garage::Vehicle::Coupe)
+}
+pub fn vehicle(kind: crate::garage::Vehicle) -> Vec<Texel> {
     let mut m = Mesh::default();
-    crate::coupe::draw(
-        &mut m,
-        Mat4::IDENTITY,
-        crate::sim::Car::default(),
-        0xffffff,
-        false,
-    );
+    crate::vehicle::draw_reflection(&mut m, kind);
     pack(&m.vs, true)
 }
 fn pack(vertices: &[Vertex], model: bool) -> Vec<Texel> {
