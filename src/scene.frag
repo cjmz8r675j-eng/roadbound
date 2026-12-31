@@ -117,6 +117,7 @@ void main(){
     vec2 p=point.xz;
     vec3 base=tint;
     float film=0.;
+    float puddle=0.;
     if(m==24){
         // Burnout rubber: matte, speckled and darker along worn streaks.
         base=tint*(.62+.55*noise(p*43.)+.22*noise(p*11.3+2.7));
@@ -145,8 +146,14 @@ void main(){
         vec3 fine=texture(grain,p*.64).rgb*2.-1.;
         float tracks=1.-smoothstep(.08,.56,abs(abs(abs(uv.x)-2.48)-.83));
         float patch=noise(p*.31)*.65+noise(p*.92)*.23+noise(p*4.6)*.12;
-        film=wet*smoothstep(.29,.7,patch+.14*tracks);
+        // World-anchored low-frequency pooling, with porous dry islands and
+        // slightly drier wheel tracks. Never put a mirror over the whole road.
+        float basin=.62*noise(p*.115)+.26*noise(p*.39+7.2)+.12*noise(p*1.9);
+        puddle=wet*smoothstep(.53,.65,basin-.035*tracks);
+        film=wet*(.14+.30*smoothstep(.32,.76,patch))+.56*puddle;
         norm=normalize(norm+(vec3(micro.x,0.,micro.y)*.29+vec3(fine.x,0.,fine.y)*.083)*(1.-film*.87));
+        vec2 ripple=vec2(sin(p.x*19.+time*7.),cos(p.y*17.-time*8.));
+        norm=normalize(norm+vec3(ripple.x,0.,ripple.y)*puddle*rain*.009);
         base=a*vec3(.826,.91,1.02)*(.84+.23*patch-.087*tracks);
         if(m==7)base=mix(base,tint*.92,smoothstep(.14,.43,a.x+fine.x*.12));
         base*=1.-.25*film;
@@ -371,13 +378,15 @@ void main(){
         c+=vec3(1.,.91,.67)*pow(max(0.,dot(reflected,sun)),123.)*(1.-night);
     }
     if(m==2||m==7){
-        float gloss=.078+.23*fr+film*(.27+.33*fr);
+        float gloss=.035+.12*fr+film*(.16+.20*fr)+puddle*(.30+.16*fr);
         vec3 reflected=environment(refl,3.);
-        if(film>.31&&d<46.){
-            vec3 ray=traceRay(point+norm*.015,refl,1.3,true);
-            reflected=mix(reflected,ray,smoothstep(.31,.58,film)*(1.-smoothstep(32.,46.,d)));
+        if(puddle>.10&&d<46.){
+            vec3 ray=traceRay(point+norm*.015,refl,mix(2.3,.65,puddle),true);
+            reflected=mix(reflected,ray,smoothstep(.10,.65,puddle)*(1.-smoothstep(32.,46.,d)));
         }
-        c=mix(c,reflected,gloss*(.58+.42*visibility));
+        // Emissive signs/lights remain visible in pools even in sun shadow.
+        // The traced neon reflection is multiplied by pooling, not painted on.
+        c=mix(c,reflected,clamp(gloss,0.,.9));
         c+=vec3(1.,.83,.69)*pow(spec,55.)*visibility*(.09+.56*film)*(1.-night);
     }
     if(m==1||m==2||m==7||m==0||m==13){
@@ -394,11 +403,25 @@ void main(){
         float fresnel=.1+.88*fr;
         if(m==5)c=mix(tint*.15,env,.49+.49*fr);
         if(m==6){
-            c=mix(c*(.86+.12*norm.y),env,.14+.67*fr+.102*max(0.,norm.y));
-            c+=fresnel*env*.16;
+            // Two-layer automotive finish: tinted metallic basecoat beneath a
+            // neutral dielectric clearcoat. Fresnel suppresses diffuse energy
+            // toward grazing angles, rather than bleaching the paint white.
+            float nv=clamp(dot(norm,v),0.,1.);
+            float coat=.04+.96*pow(1.-nv,5.);
+            vec3 metallic=env*mix(vec3(.18),tint,.72);
+            vec3 under=c*.90+metallic*(.17+.12*fr);
+            c=under*(1.-coat)+env*coat;
+            vec3 halfV=normalize(v+sun);
+            float nh=max(0.,dot(norm,halfV));
+            float alpha2=.0081;
+            float denom=nh*nh*(alpha2-1.)+1.;
+            float ggx=alpha2/(3.14159265*denom*denom);
+            c+=vec3(1.,.91,.79)*min(ggx,18.)*.085*visibility*(1.-night);
+            float flakes=smoothstep(.97,1.,hash(floor(point.xz*1100.)));
+            c+=tint*flakes*.035*nd*visibility*(1.-night);
         }
         if(m==10)c=mix(c,env,.41+.38*fr);
-        c+=vec3(1.,.92,.83)*visibility*(pow(spec,290.)*1.7+pow(spec,34.)*.15)*(1.-night);
+        if(m!=6)c+=vec3(1.,.92,.83)*visibility*(pow(spec,290.)*1.7+pow(spec,34.)*.15)*(1.-night);
     }
     if(m==8)c=tint*(.978+.048*hash(floor(point.xy*1180.)));
     vec3 beam=point-car;
