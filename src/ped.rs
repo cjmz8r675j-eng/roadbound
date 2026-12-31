@@ -6,6 +6,7 @@ use glam::*;
 
 #[derive(Clone, Copy)]
 pub struct Ped {
+    pub path: Option<usize>,
     pub road: usize,
     pub s: f32,
     pub dir: f32,
@@ -70,6 +71,7 @@ pub fn spawn(w: &World) -> Vec<Ped> {
                     rng.range(0., len)
                 };
                 out.push(Ped {
+                    path: None,
                     road,
                     s: s.rem_euclid(len),
                     dir: if rng.f() < 0.5 { 1. } else { -1. },
@@ -93,6 +95,7 @@ pub fn spawn(w: &World) -> Vec<Ped> {
                 || (p.y > -420. && p.x > 980.);
             if village && !(485.0..560.0).contains(&s) && rng.f() < 0.72 {
                 out.push(Ped {
+                    path: None,
                     road: 0,
                     s,
                     dir: if i % 3 == 0 { 1. } else { -1. },
@@ -106,10 +109,59 @@ pub fn spawn(w: &World) -> Vec<Ped> {
             }
         }
     }
+    for (path, points) in w.walk_paths.iter().enumerate() {
+        let len: f32 = points.windows(2).map(|p| p[0].distance(p[1])).sum();
+        if len < 10. {
+            continue;
+        }
+        for j in 0..((len / 7.).ceil() as usize).clamp(3, 36) {
+            out.push(Ped {
+                path: Some(path),
+                road: 0,
+                s: rng.range(0., len),
+                dir: if j % 2 == 0 { 1. } else { -1. },
+                side: if j % 3 == 0 { -1. } else { 1. },
+                speed: rng.range(0.75, 1.5),
+                phase: rng.range(0., 6.28),
+                seed,
+                len,
+            });
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        }
+    }
     out
 }
 
 impl Ped {
+    pub fn position(&self, w: &World) -> Option<(Vec2, Vec2)> {
+        if let Some(path) = self.path {
+            let points = w.walk_paths.get(path)?;
+            let mut s = self.s.clamp(0., self.len - 0.001);
+            for pair in points.windows(2) {
+                let d = pair[1] - pair[0];
+                let len = d.length();
+                if len < 0.001 {
+                    continue;
+                }
+                if s <= len {
+                    let direction = d / len;
+                    return Some((
+                        pair[0] + direction * s + right(direction) * self.side * 0.38,
+                        direction * self.dir,
+                    ));
+                }
+                s -= len;
+            }
+            None
+        } else {
+            w.lane_at(self.road, self.s).map(|(p, d, width)| {
+                (
+                    p + right(d) * self.side * (width * 0.5 + 0.97),
+                    d * self.dir,
+                )
+            })
+        }
+    }
     pub fn step(&mut self, dt: f32) {
         if self.len <= 0. {
             return;
@@ -117,20 +169,20 @@ impl Ped {
         self.phase += self.speed * dt * 5.1;
         self.s += self.dir * self.speed * dt;
         if self.s > self.len {
-            self.s -= self.len;
+            self.s = (2. * self.len - self.s).max(0.);
+            self.dir = -1.;
         } else if self.s < 0. {
-            self.s += self.len;
+            self.s = -self.s;
+            self.dir = 1.;
         }
     }
 }
 
 pub fn draw(m: &mut Mesh, w: &World, p: &Ped) {
-    let Some((base, d, width)) = w.lane_at(p.road, p.s) else {
+    let Some((pos, v)) = p.position(w) else {
         return;
     };
-    let pos = base + right(d) * p.side * (width * 0.5 + 0.97);
     let gy = w.ground(pos) + 0.073;
-    let v = d * p.dir;
     let yaw = angle(v);
     let mut seed = p.seed ^ 0x51ed270b;
     let pick =
@@ -253,4 +305,25 @@ pub fn draw(m: &mut Mesh, w: &World, p: &Ped) {
     }
     m.model = Mat4::IDENTITY;
     m.kind = 0.;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn beach_crowds_follow_their_own_paths_and_turn_at_the_ends() {
+        let w = coast();
+        let crowd = spawn(&w);
+        let mut beach: Vec<_> = crowd.into_iter().filter(|p| p.path.is_some()).collect();
+        assert!(beach.len() >= 12);
+        for p in &mut beach {
+            for _ in 0..2000 {
+                p.step(0.1);
+            }
+            assert!((0. ..=p.len).contains(&p.s));
+            let (at, direction) = p.position(&w).unwrap();
+            assert!(at.is_finite() && direction.is_finite());
+            assert!(w.near(at).2 > 6.);
+        }
+    }
 }

@@ -543,8 +543,21 @@ impl Sim {
         // Run them at 30 Hz; the renderer extrapolates the remainder.
         self.ped_acc += DT;
         if self.ped_acc >= DT * 4. - 0.00001 {
-            for p in &mut self.peds {
-                p.step(DT * 4.);
+            let positions: Vec<_> = self.peds.iter().map(|p| p.position(w)).collect();
+            for (i, p) in self.peds.iter_mut().enumerate() {
+                let blocked = positions[i].is_some_and(|(at, dir)| {
+                    positions.iter().enumerate().any(|(j, other)| {
+                        j != i
+                            && other.is_some_and(|(q, _)| {
+                                (q - at).dot(dir) > 0.
+                                    && (q - at).dot(dir) < 1.2
+                                    && (q - at).dot(right(dir)).abs() < 0.43
+                            })
+                    }) || (self.car.pos.distance(at) < 2.1 && self.car.speed.abs() < 3.)
+                });
+                if !blocked {
+                    p.step(DT * 4.);
+                }
             }
             self.ped_acc = 0.;
         }

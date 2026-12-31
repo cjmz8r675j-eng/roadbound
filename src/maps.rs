@@ -1108,6 +1108,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     let url = source()?;
     let mut buildings: Vec<(Vec<Vec2>, f32, u32)> = vec![];
     let mut water: Vec<(Vec<Vec2>, Vec<usize>)> = vec![];
+    let mut beaches: Vec<Vec<Vec2>> = vec![];
     let mut names = Vec::<StreetName>::new();
     // (points with hole starts, colour, layer height offset)
     let mut lands: Vec<(Vec<Vec2>, Vec<usize>, u32, f32)> = vec![];
@@ -1262,6 +1263,9 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                             {
                                 let (colour, off) = landuse_style(&l.name, class);
                                 let ring = clip_ring(&pts);
+                                if class == "beach" && ring.len() >= 3 && area(&ring) > 0. {
+                                    beaches.push(ring.clone());
+                                }
                                 // Earcut only uses boundary vertices: long triangles
                                 // across a big polygon interpolate perimeter heights
                                 // over the interior and sheet across the terrain.
@@ -1584,6 +1588,39 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
             &mut rng,
         );
         w.solids.push((p, 0.34));
+    }
+    // Generate walks only within mapped beach polygons and outside water,
+    // buildings and road ribbons. Split at gaps rather than bridging obstacles.
+    for ring in &beaches {
+        let lo = ring.iter().copied().fold(Vec2::splat(f32::MAX), Vec2::min);
+        let hi = ring.iter().copied().fold(Vec2::splat(-f32::MAX), Vec2::max);
+        let along_x = hi.x - lo.x > hi.y - lo.y;
+        let mid = (lo + hi) * 0.5;
+        let mut run = Vec::new();
+        for i in 1..80 {
+            let t = i as f32 / 80.;
+            let p = if along_x {
+                vec2(lo.x + (hi.x - lo.x) * t, mid.y)
+            } else {
+                vec2(mid.x, lo.y + (hi.y - lo.y) * t)
+            };
+            let (road, _, gap) = w.near(p);
+            let safe = inside(p, ring)
+                && gap > road.width * 0.5 + 2.
+                && w.wall_contact(p).is_none()
+                && !water.iter().any(|(ps, holes)| {
+                    inside(p, &ps[..holes.first().copied().unwrap_or(ps.len())])
+                });
+            if safe {
+                run.push(p);
+            }
+            if !safe || i == 79 {
+                if run.len() >= 4 && run[0].distance(*run.last().unwrap()) > 12. {
+                    w.walk_paths.push(std::mem::take(&mut run));
+                }
+                run.clear();
+            }
+        }
     }
     Ok(w)
 }

@@ -171,7 +171,7 @@ impl Frame {
         for p in &sim.peds {
             let mut visual = *p;
             visual.step(sim.ped_remainder());
-            if let Some((base, _, _)) = w.lane_at(visual.road, visual.s)
+            if let Some((base, _)) = visual.position(w)
                 && base.distance_squared(self.car.pos) < 190. * 190.
             {
                 crate::ped::draw(m, w, &visual);

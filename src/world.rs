@@ -34,6 +34,8 @@ pub struct World {
     pub large: Mesh,
     pub route_len: f32,
     pub start: Vec2,
+    /// Ground-following pedestrian-only promenades and verified beach paths.
+    pub walk_paths: Vec<Vec<Vec2>>,
     pub solids: Vec<(Vec2, f32)>,
     walls: HashMap<(i32, i32), Vec<(Vec2, Vec2, Vec2)>>,
     pub center: Option<(f64, f64)>,
@@ -85,6 +87,7 @@ impl World {
             solids: vec![],
             walls: HashMap::new(),
             start: Vec2::ZERO,
+            walk_paths: vec![],
             center: None,
             elev: None,
             elev_n: 0,
@@ -516,6 +519,16 @@ pub fn coast() -> World {
     );
 
     w.large.kind = WATER;
+    // A shoreline promenade on the dry strip between the pass and the lake.
+    // Its own path keeps beach walkers off the vehicle road.
+    w.walk_paths.push(
+        (0..=30)
+            .map(|i| {
+                let y = -180. + i as f32 * 10.;
+                vec2(-17. + 2. * (y * 0.02).sin(), y)
+            })
+            .collect(),
+    );
     w.large.quad(
         vec3(-3100., -6., -3200.),
         vec3(-3100., -6., 2600.),
