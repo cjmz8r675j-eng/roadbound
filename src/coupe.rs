@@ -430,6 +430,7 @@ pub fn traffic_shell(m: &mut Mesh, pose: Mat4, c: Car, s: &Spec) {
             |u, v| hull_material(s, u * 11., v * 13., c.paint),
         );
         for z in [-1.39, 1.39] {
+            let first_wheel_vertex = m.vs.len();
             let wheel = (if z > 0. { 2 } else { 0 }) + if side > 0. { 1 } else { 0 };
             m.model = pose
                 * Mat4::from_translation(vec3(side * 0.895, 0.348 + c.wheel_travel[wheel], z))
@@ -448,6 +449,9 @@ pub fn traffic_shell(m: &mut Mesh, pose: Mat4, c: Car, s: &Spec) {
                     0.031,
                     0x303943,
                 );
+            }
+            for vertex in &mut m.vs[first_wheel_vertex..] {
+                vertex.uv[1] = RIGID_WHEEL_TAG - wheel as f32;
             }
             m.model = pose;
         }
@@ -672,6 +676,7 @@ pub fn draw_spec(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool, s: &
             0x313438,
         );
         for z in [-1.39, 1.39] {
+            let first_wheel_vertex = m.vs.len();
             let wheel = (if z > 0. { 2 } else { 0 }) + if side > 0. { 1 } else { 0 };
             let p = vec3(side * 0.895, 0.348 + c.wheel_travel[wheel], z);
             m.model = pose
@@ -717,19 +722,55 @@ pub fn draw_spec(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool, s: &
                 m.beam(q(0.032, 0.), q(0.262, 0.21), 0.025, 0.025, 0x555960);
             }
             m.disc(Vec3::X * side * 0.193, 0.063, 0.027, 0x24262a);
+            for vertex in &mut m.vs[first_wheel_vertex..] {
+                vertex.uv[1] = RIGID_WHEEL_TAG - wheel as f32;
+            }
         }
         m.model = pose;
     }
     m.kind = 0.;
     m.model = Mat4::IDENTITY;
 }
-pub fn deform(vertices: &mut [Vertex], pose: Mat4, dents: Vec4) {
-    if dents.max_element() < 0.01 {
+pub fn deform(vertices: &mut [Vertex], pose: Mat4, car: &Car) {
+    let dents = car.dents;
+    if dents.max_element() < 0.01 && !car.structure.initialized() {
         return;
     }
     let local = pose.inverse();
     for v in vertices {
         let mut p = local.transform_point3(Vec3::from_array(v.pos));
+        if car.structure.initialized() {
+            let n = local.transform_vector3(Vec3::from_array(v.normal));
+            let mark;
+            if (RIGID_WHEEL_TAG - 3. ..=RIGID_WHEEL_TAG).contains(&v.uv[1]) {
+                let wheel = (RIGID_WHEEL_TAG - v.uv[1]).round() as usize;
+                let mount = vec3(
+                    if wheel % 2 == 0 { -0.895 } else { 0.895 },
+                    0.348,
+                    if wheel < 2 { -1.39 } else { 1.39 },
+                );
+                p += car.structure.displacement(mount);
+                mark = 0.;
+            } else {
+                let (deformed, normal, displacement) = car.structure.deform(p, n);
+                p = deformed;
+                v.normal = pose
+                    .transform_vector3(normal)
+                    .normalize_or(Vec3::Y)
+                    .to_array();
+                mark = displacement;
+            }
+            v.pos = pose.transform_point3(p).to_array();
+            let crease = (p.x * 11. + p.y * 17. + p.z * 13.).sin();
+            if mark > 0.12 && v.kind == PAINT && crease > 1.1 - mark * 1.8 {
+                v.color = col(if crease > 0.7 { 0x777a7c } else { 0x252b31 }).to_array();
+                v.kind = 0.;
+            } else if mark > 0.23 && (v.kind == LIGHT || v.kind == GLASS) {
+                v.color = col(0x303c45).to_array();
+                v.kind = 0.;
+            }
+            continue;
+        }
         let end = (p.z.abs() - 0.85).clamp(0., 1.4) / 1.4;
         let side = ((p.x.abs() - 0.45) / 0.62).clamp(0., 1.);
         let lengthwise = if p.z < 0. { dents.x } else { dents.y } * end * end;

@@ -570,7 +570,7 @@ pub fn draw_traffic(m: &mut Mesh, pose: Mat4, car: SimCar) {
     }
     m.model = Mat4::IDENTITY;
     m.kind = 0.;
-    coupe::deform(&mut m.vs[first..], pose, car.dents);
+    coupe::deform(&mut m.vs[first..], pose, &car);
 }
 
 /// Low-cost ray proxies retain each traffic class's roof and load-area size.
@@ -622,6 +622,48 @@ pub fn draw_reflection(m: &mut Mesh, kind: Vehicle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn soft_crashes_deform_every_body_but_keep_wheels_rigid() {
+        for kind in Vehicle::ALL {
+            let mut car = SimCar::default();
+            car.body_style = kind;
+            let bounds = traffic_proxy(kind).0;
+            car.structure
+                .impact(vec3(-0.8, 0.55, -bounds.z), Vec3::Z, 30., bounds);
+            for _ in 0..180 {
+                car.structure.step(crate::sim::DT);
+            }
+            let mut mesh = Mesh::default();
+            draw(&mut mesh, Mat4::IDENTITY, car, kind, 0xd12319, false);
+            let before = mesh.vs.clone();
+            coupe::deform(&mut mesh.vs, Mat4::IDENTITY, &car);
+            assert!(
+                before
+                    .iter()
+                    .zip(&mesh.vs)
+                    .any(|(a, b)| Vec3::from(a.pos).distance(Vec3::from(b.pos)) > 0.02),
+                "{kind:?}"
+            );
+            assert!(
+                mesh.vs
+                    .iter()
+                    .all(|v| v.pos.iter().chain(v.normal.iter()).all(|n| n.is_finite()))
+            );
+            for wheel in 0..4 {
+                let tag = RIGID_WHEEL_TAG - wheel as f32;
+                let mut displacement = None;
+                for (a, b) in before.iter().zip(&mesh.vs).filter(|(a, _)| a.uv[1] == tag) {
+                    let delta = Vec3::from(b.pos) - Vec3::from(a.pos);
+                    if let Some(previous) = displacement {
+                        assert!(delta.distance(previous) < 1e-5, "wheel stretched: {kind:?}");
+                    } else {
+                        displacement = Some(delta);
+                    }
+                }
+                assert!(displacement.is_some());
+            }
+        }
+    }
     #[test]
     fn traffic_reflections_keep_class_proportions() {
         let (coupe, _) = traffic_proxy(Vehicle::Coupe);

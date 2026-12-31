@@ -59,6 +59,9 @@ pub const SKID: f32 = 24.;
 pub const SMOKE: f32 = 25.;
 pub const NEON: f32 = 26.;
 pub const SPRAY: f32 = 27.;
+/// Dynamic wheel vertices use an otherwise-unused UV channel to identify
+/// rigid wheel assemblies attached to deforming chassis mounts (four IDs).
+pub const RIGID_WHEEL_TAG: f32 = -400.;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

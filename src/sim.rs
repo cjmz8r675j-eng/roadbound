@@ -49,6 +49,7 @@ pub struct Car {
     pub damage: f32,
     /// Front, rear, left, and right body damage.
     pub dents: Vec4,
+    pub structure: crate::softbody::SoftBody,
     impact_cooldown: f32,
     /// Extra rear-wheel spin angle (radians) while the tires are smoking.
     pub wheelspin: f32,
@@ -85,7 +86,26 @@ pub fn diff(a: f32, b: f32) -> f32 {
     (a - b + PI).rem_euclid(TAU) - PI
 }
 impl Car {
+    fn support(&self, direction: Vec2) -> f32 {
+        let f = fwd(self.yaw);
+        let r = right(f);
+        if self.structure.initialized() {
+            (0..crate::softbody::NODES)
+                .map(|i| {
+                    let p = self.structure.node(i);
+                    (r * p.x - f * p.z).dot(direction)
+                })
+                .fold(0.2, f32::max)
+        } else {
+            let half = half_size(self.body_style);
+            half.y * direction.dot(f).abs() + half.x * direction.dot(r).abs()
+        }
+    }
     fn impact(&mut self, normal: Vec2, closing: f32) {
+        let radius = self.support(-normal);
+        self.impact_at(normal, closing, -normal * radius);
+    }
+    fn impact_at(&mut self, normal: Vec2, closing: f32, point: Vec2) {
         if closing < 2.5 || self.impact_cooldown > 0. {
             return;
         }
@@ -102,6 +122,11 @@ impl Car {
         self.heave_velocity += (closing * 0.018).min(0.5);
         self.pitch_velocity += end * severity * 0.8;
         self.roll_velocity += side * severity * 0.8;
+        let local_hit = vec3(point.dot(right(f)), 0.55, -point.dot(f));
+        let local_normal = vec3(normal.dot(right(f)), 0., -normal.dot(f));
+        let (bounds, _) = crate::vehicle::traffic_proxy(self.body_style);
+        self.structure
+            .impact(local_hit, local_normal, closing, bounds);
         self.impact_cooldown = 0.25;
     }
     fn velocity(self) -> Vec2 {
@@ -117,8 +142,11 @@ impl Car {
     fn static_contact(&mut self, normal: Vec2, lever: Vec2) {
         let closing = -self.velocity().dot(normal);
         if closing > 0. {
-            self.impact(normal, closing);
-            self.impulse(normal * closing * 1.08, lever);
+            self.impact_at(normal, closing, lever - normal * 1.05);
+            // Plastic crumple zones absorb normal kinetic energy; tangential
+            // motion is preserved. Harder impacts have less elastic rebound.
+            let restitution = 0.08 * (-closing / 18.).exp();
+            self.impulse(normal * closing * (1. + restitution), lever);
         }
     }
     pub fn spawn(w: &World, p: Vec2) -> Self {
@@ -305,15 +333,34 @@ fn car_contact(a: &Car, b: &Car) -> Option<(Vec2, f32)> {
     let delta = a.pos - b.pos;
     let mut best = (Vec2::ZERO, f32::MAX);
     for axis in [af, ar, bf, br] {
-        let extent_a = af.dot(axis).abs() * ah.y + ar.dot(axis).abs() * ah.x;
-        let extent_b = bf.dot(axis).abs() * bh.y + br.dot(axis).abs() * bh.x;
-        let penetration = extent_a + extent_b - delta.dot(axis).abs();
+        let projection = |car: &Car, f: Vec2, r: Vec2, half: Vec2| {
+            if car.structure.initialized() {
+                let mut lo = f32::MAX;
+                let mut hi = -f32::MAX;
+                for i in 0..crate::softbody::NODES {
+                    let p = car.structure.node(i);
+                    let d = (r * p.x - f * p.z).dot(axis);
+                    lo = lo.min(d);
+                    hi = hi.max(d);
+                }
+                (lo, hi)
+            } else {
+                let extent = f.dot(axis).abs() * half.y + r.dot(axis).abs() * half.x;
+                (-extent, extent)
+            }
+        };
+        let (alo, ahi) = projection(a, af, ar, ah);
+        let (blo, bhi) = projection(b, bf, br, bh);
+        let distance = delta.dot(axis);
+        let negative = ahi + distance - blo;
+        let positive = bhi - alo - distance;
+        let penetration = negative.min(positive);
         if penetration <= 0. {
             return None;
         }
         if penetration < best.1 {
             best = (
-                axis * if delta.dot(axis) >= 0. { 1. } else { -1. },
+                axis * if positive < negative { 1. } else { -1. },
                 penetration,
             );
         }
@@ -554,6 +601,7 @@ impl Sim {
             pitch: self.last.pitch + (self.car.pitch - self.last.pitch) * f,
             heave: self.last.heave + (self.car.heave - self.last.heave) * f,
             wheel_travel: self.last.wheel_travel.lerp(self.car.wheel_travel, f),
+            structure: self.car.structure.interpolate(&self.last.structure, f),
             ..self.car
         }
     }
@@ -702,6 +750,7 @@ impl Sim {
                 wreck.spin += wreck.speed * DT / 0.343;
                 wreck.braking = true;
                 wreck.suspension(w, 0., 0., false);
+                wreck.structure.step(DT);
                 *car = *wreck;
             }
         }
@@ -740,6 +789,10 @@ impl Sim {
         self.last = self.car;
         let c = &mut self.car;
         c.body_style = self.vehicle;
+        if c.structure.initialized() {
+            c.structure
+                .configure(crate::vehicle::traffic_proxy(self.vehicle).0);
+        }
         c.hit_speed = 0.;
         c.impact_velocity *= (-DT * 2.8).exp();
         c.collision_spin *= (-DT * 2.5).exp();
@@ -1021,7 +1074,11 @@ impl Sim {
         self.skids
             .retain(|s| clock - s.born < 55. && flat(s.a).distance_squared(c.pos) < 420. * 420.);
         if w.city {
-            for offset in [f * 1.12, -f * 1.12, Vec2::ZERO] {
+            for offset in [
+                f * (c.support(f) - 1.05).max(0.),
+                -f * (c.support(-f) - 1.05).max(0.),
+                Vec2::ZERO,
+            ] {
                 if let Some((position, normal)) = w.wall_contact(c.pos + offset) {
                     c.static_contact(normal, offset);
                     c.pos = position - offset;
@@ -1031,10 +1088,11 @@ impl Sim {
         if self.off {
             for &(p, r) in &w.solids {
                 let d = c.pos - p;
-                if d.length_squared() < (r + 1.05).powi(2) {
-                    let normal = d.normalize_or(Vec2::X);
+                let normal = d.normalize_or(Vec2::X);
+                let support = c.support(-normal);
+                if d.length_squared() < (r + support).powi(2) {
                     c.static_contact(normal, -normal);
-                    c.pos = p + normal * (r + 1.06);
+                    c.pos = p + normal * (r + support + 0.01);
                 }
             }
         }
@@ -1050,8 +1108,16 @@ impl Sim {
                     let impulse = normal * (closing * 1.08 / (1. / ma + 1. / mb));
                     let offset = other.pos - c.pos;
                     let lever = (offset - normal * offset.dot(normal)).clamp_length_max(2.);
-                    c.impact(normal, closing);
-                    other.impact(-normal, closing);
+                    let ah = half_size(c.body_style);
+                    let bh = half_size(other.body_style);
+                    let af = fwd(c.yaw);
+                    let bf = fwd(other.yaw);
+                    let ar = right(af);
+                    let br = right(bf);
+                    let a_radius = normal.dot(af).abs() * ah.y + normal.dot(ar).abs() * ah.x;
+                    let b_radius = normal.dot(bf).abs() * bh.y + normal.dot(br).abs() * bh.x;
+                    c.impact_at(normal, closing, lever - normal * a_radius);
+                    other.impact_at(-normal, closing, -lever + normal * b_radius);
                     c.impulse(impulse / ma, lever);
                     other.impulse(-impulse / mb, -lever);
                     other.braking = true;
@@ -1079,6 +1145,7 @@ impl Sim {
                 *c = Car {
                     damage: c.damage,
                     dents: c.dents,
+                    structure: c.structure,
                     ..Car::spawn(w, near)
                 };
                 self.last = *c;
@@ -1109,11 +1176,29 @@ impl Sim {
         if c.hit_speed > 0. {
             self.particles.crash(w, *c);
         }
+        c.structure.step(DT);
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn soft_structure_changes_collision_support_and_recovery_repairs_it() {
+        let w = straight();
+        let mut sim = Sim::new(&w);
+        let f = fwd(sim.car.yaw);
+        let pristine = sim.car.support(f);
+        sim.car.impact_at(-f, 35., f * pristine);
+        for _ in 0..480 {
+            sim.car.structure.step(DT);
+        }
+        let crushed = sim.car.support(f);
+        assert!(sim.car.structure.initialized());
+        assert!(crushed < pristine - 0.01, "{crushed} vs {pristine}");
+        sim.reset(&w, Vec2::ZERO);
+        assert!(!sim.car.structure.initialized());
+        assert_eq!(sim.car.dents, Vec4::ZERO);
+    }
     #[test]
     fn traffic_spawns_clear_of_the_player_and_other_traffic() {
         let w = straight();
@@ -1165,6 +1250,7 @@ mod tests {
         assert!(!sim.wrecks.is_empty());
         let wreck = sim.wrecks.values().next().unwrap();
         assert!(wreck.damage > 0. && wreck.dents.max_element() > 0.);
+        assert!(wreck.structure.initialized());
         let id = wreck.traffic_id;
         for _ in 0..120 {
             sim.step(&w, Input::default(), true);

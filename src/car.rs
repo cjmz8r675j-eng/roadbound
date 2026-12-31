@@ -198,7 +198,7 @@ impl Frame {
                     self.paint,
                     self.braking,
                 );
-                crate::coupe::deform(&mut m.vs[start..], self.pose, self.car.dents);
+                crate::coupe::deform(&mut m.vs[start..], self.pose, &self.car);
             }
             _ => interior(
                 m,
@@ -840,10 +840,11 @@ fn interior(
     } else {
         crate::vehicle::hood(m, vehicle.base(), color);
     }
-    crate::coupe::deform(&mut m.vs[start..], pose, c.dents);
+    crate::coupe::deform(&mut m.vs[start..], pose, &c);
     if !cockpit {
         return;
     }
+    let cabin_start = m.vs.len();
     dashboard(m);
     cabin_details(m, pose, vehicle);
 
@@ -1475,6 +1476,9 @@ fn interior(
         );
     }
     m.model = pose;
+    if c.structure.initialized() {
+        crate::coupe::deform(&mut m.vs[cabin_start..], pose, &c);
+    }
 }
 #[cfg(test)]
 mod tests {
