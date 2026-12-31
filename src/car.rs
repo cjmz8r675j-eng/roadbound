@@ -925,7 +925,9 @@ fn interior(
         );
     }
     let speed = (c.speed.abs() * 3.6).round() as usize;
-    let digits = if speed >= 100 {
+    let digits = if speed >= 1000 {
+        4
+    } else if speed >= 100 {
         3
     } else if speed >= 10 {
         2
@@ -933,8 +935,8 @@ fn interior(
         1
     };
     for i in 0..digits {
-        let d = (speed / [1, 10, 100][i]) % 10;
-        let x = cx + 0.022 - i as f32 * 0.040;
+        let d = (speed / [1, 10, 100, 1000][i]) % 10;
+        let x = cx + 0.025 - i as f32 * if digits == 4 { 0.030 } else { 0.040 };
         seg7(
             m,
             DIGITS[d],

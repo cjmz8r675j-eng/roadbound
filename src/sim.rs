@@ -540,7 +540,7 @@ pub struct Sim {
     pub grip_scale: f32,
     pub vehicle: Vehicle,
 }
-pub const TOP_SPEED: f32 = 400. / 3.6;
+pub const TOP_SPEED: f32 = 1000. / 3.6;
 impl Sim {
     pub fn ped_remainder(&self) -> f32 {
         self.ped_acc
@@ -819,7 +819,7 @@ impl Sim {
             9.42
         } else {
             11.67
-        }) * self.grip_scale.clamp(0., 1000.);
+        }) * self.grip_scale.clamp(0., crate::garage::MAX_GRIP);
         // Burnout: throttle and brake held together at low speed spins the rear
         // tires against the brakes. The engine flares in first gear, the car
         // creeps forward slowly and the tires leave smoke and rubber.
@@ -854,7 +854,12 @@ impl Sim {
             }
         }
         // Approximate wheel force for a 1,480 kg 6-speed coupe.
-        let brake_full = (i.brake * 12.1 + if i.hand { 7.9 } else { 0. }).min(grip);
+        // Strong game-tuned brakes with progressive pedal response. Extra
+        // grip also grants brake authority, rather than only cornering grip.
+        let assistance = self.grip_scale.max(1.).sqrt().min(12.);
+        let brake_full = (i.brake.clamp(0., 1.).powf(0.75) * 38. * assistance
+            + if i.hand { 12. } else { 0. })
+        .min(grip * 2.4);
         // During a burnout the brakes cannot hold the drive torque at the rear
         // wheels, so only part of the braking force reaches the road.
         let brake = if burning {
@@ -865,7 +870,7 @@ impl Sim {
         let d = fwd(c.yaw);
         let grade = (w.ground(c.pos + d) - w.ground(c.pos - d)) * 0.5;
         // Road load matches the old coupe below ~100 km/h, then tapers so it
-        // can pull all the way to the 400 km/h limiter instead of capping
+        // can pull all the way to the 1000 km/h limiter instead of capping
         // itself at the old ~250 km/h terminal speed.
         let road_drag = 0.179 + v * v * 0.00064 / (1. + (v / 42.).powi(4));
         let drive_throttle = if c.neutral { 0. } else { throttle * engagement };
@@ -878,7 +883,7 @@ impl Sim {
         let slope = 9.81 * grade * ((v + throttle * 2.).min(1.));
         // Launch tuning: 0-100 km/h takes exactly `accel_time` seconds at full
         // throttle (a linear ramp of a_target below 100 km/h). Above 100 km/h
-        // drive blends up to a floor that still overcomes drag at 400 km/h.
+        // drive blends up to a floor that still overcomes drag at 1000 km/h.
         let a0 = (100. / 3.6) / self.accel_time.clamp(0.1, 100.);
         let blend = ((v - 100. / 3.6) / 20.).clamp(0., 1.);
         let hi = a0.max(1.6);
@@ -1182,6 +1187,36 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thousand_kmh_limit_and_high_grip_emergency_braking() {
+        let w = straight();
+        let mut sim = Sim::new(&w);
+        sim.grip_scale = crate::garage::MAX_GRIP;
+        sim.car.speed = TOP_SPEED - 0.1;
+        for _ in 0..30 {
+            sim.step(
+                &w,
+                Input {
+                    gas: 1.,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert!((sim.car.speed * 3.6 - 1000.).abs() < 0.1);
+        for _ in 0..120 {
+            sim.step(
+                &w,
+                Input {
+                    brake: 1.,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert_eq!(sim.car.speed, 0.);
+        assert!(sim.car.pos.is_finite());
+    }
     #[test]
     fn barrier_collision_drives_the_soft_body_solver() {
         let w = crate::world::crash_test();
@@ -1593,6 +1628,9 @@ mod tests {
         }
         assert_eq!(s.car.speed, 0.);
         s.car.rev = true;
+        // Stronger brakes now stop before the bend takes us off the road.
+        // Put this reverse-traction case explicitly on the shoulder.
+        s.car.pos.x = 12.;
         report[6] = 0;
         report[7] = 255;
         for _ in 0..120 {
@@ -1706,7 +1744,7 @@ mod tests {
         };
         let (wet, dry) = (stop(true), stop(false));
         eprintln!("Braking distance from 28 m/s, wet {wet:.1} m, dry {dry:.1} m");
-        assert!(wet > dry + 4. && wet < 48.);
+        assert!(wet > dry + 2. && wet < 22. && dry < 18.);
     }
     #[test]
     fn timed_lap() {

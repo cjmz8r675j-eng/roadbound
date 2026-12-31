@@ -90,13 +90,14 @@ impl Vehicle {
     }
 }
 
-/// Exact zero, linear control to 1x at the midpoint, then logarithmic to 1000x.
+pub const MAX_GRIP: f32 = 10_000.;
+/// Exact zero, linear control to 1x at the midpoint, then logarithmic to 10000x.
 pub fn grip_at(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
     if t <= 0.5 {
         t * 2.
     } else {
-        1000f32.powf((t - 0.5) * 2.)
+        MAX_GRIP.powf((t - 0.5) * 2.)
     }
 }
 pub fn grip_position(grip: f32) -> f32 {
@@ -105,7 +106,7 @@ pub fn grip_position(grip: f32) -> f32 {
     } else if grip <= 1. {
         grip * 0.5
     } else {
-        (0.5 + grip.min(1000.).log10() / 6.).clamp(0., 1.)
+        (0.5 + grip.min(MAX_GRIP).log10() / 8.).clamp(0., 1.)
     }
 }
 
@@ -158,7 +159,7 @@ impl Garage {
             grip: doc["grip"]
                 .as_f64()
                 .filter(|v| v.is_finite())
-                .map_or(1., |v| v.clamp(0., 1000.) as f32),
+                .map_or(1., |v| v.clamp(0., MAX_GRIP as f64) as f32),
             color: doc["color"].as_u64().unwrap_or(0).min(5) as usize,
         }
     }
@@ -171,7 +172,7 @@ impl Garage {
                 Vehicle::Custom(i) => format!("custom:{}", crate::custom_car::cars().get(i)?.id),
                 _ => self.vehicle.label().to_owned(),
             },
-            "grip": self.grip.clamp(0., 1000.),
+            "grip": self.grip.clamp(0., MAX_GRIP),
             "color": self.color
         });
         fs::write(&tmp, json.to_string()).ok()?;
@@ -185,8 +186,8 @@ mod tests {
     fn grip_endpoints_and_inversion() {
         assert_eq!(grip_at(0.), 0.);
         assert_eq!(grip_at(0.5), 1.);
-        assert!((grip_at(1.) - 1000.).abs() < 0.001);
-        for value in [0., 0.05, 0.5, 1., 2., 10., 100., 1000.] {
+        assert!((grip_at(1.) - MAX_GRIP).abs() < 0.001);
+        for value in [0., 0.05, 0.5, 1., 2., 10., 100., 1000., 10_000.] {
             assert!((grip_at(grip_position(value)) - value).abs() < value.max(1.) * 0.0001);
         }
         assert!(Vehicle::ALL.iter().all(|v| v.next(1).next(-1) == *v));
