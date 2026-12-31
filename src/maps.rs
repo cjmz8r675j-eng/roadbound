@@ -53,6 +53,24 @@ struct Value {
     u: u64,
     #[prost(sint64, tag = "6")]
     z: i64,
+    #[prost(bool, tag = "7")]
+    b: bool,
+}
+fn tile_flag(v: &Value) -> bool {
+    v.b || v.i != 0 || v.z != 0 || v.u != 0 || matches!(v.s.as_str(), "true" | "yes" | "1")
+}
+fn tile_flow(v: &Value) -> i8 {
+    if v.z != 0 {
+        v.z.signum() as i8
+    } else if v.i != 0 {
+        v.i.signum() as i8
+    } else if v.s == "-1" {
+        -1
+    } else if tile_flag(v) {
+        1
+    } else {
+        0
+    }
 }
 impl Layer {
     fn get<'a>(&'a self, f: &Feature, k: &str) -> Option<&'a Value> {
@@ -1239,14 +1257,9 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                                 ) || matches!(
                                     subclass,
                                     "motorway" | "trunk" | "motorway_link" | "trunk_link"
-                                ) || l
-                                    .get(f, "ramp")
-                                    .is_some_and(|v| v.i != 0 || v.z != 0 || v.u != 0);
+                                ) || l.get(f, "ramp").is_some_and(tile_flag);
                                 // Signed flow is relative to the digitized line.
-                                let flow = l.get(f, "oneway").map_or(0, |v| {
-                                    let n = if v.z != 0 { v.z } else { v.i };
-                                    n.signum() as i8
-                                });
+                                let flow = l.get(f, "oneway").map_or(0, tile_flow);
                                 for path in paths {
                                     w.road_with_rules(
                                         match class {
@@ -1694,6 +1707,35 @@ pub fn load(q: String, shift: Option<(Vec2, (f64, f64))>) -> Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn road_rules_accept_boolean_unsigned_and_signed_tile_properties() {
+        assert!(tile_flag(&Value {
+            b: true,
+            ..Default::default()
+        }));
+        assert_eq!(
+            tile_flow(&Value {
+                u: 1,
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            tile_flow(&Value {
+                z: -1,
+                ..Default::default()
+            }),
+            -1
+        );
+        assert_eq!(
+            tile_flow(&Value {
+                s: "-1".into(),
+                ..Default::default()
+            }),
+            -1
+        );
+        assert_eq!(tile_flow(&Value::default()), 0);
+    }
     #[test]
     fn road_cleanup_deduplicates_reversed_and_partial_tile_edges() {
         let mut seen = std::collections::HashSet::new();
