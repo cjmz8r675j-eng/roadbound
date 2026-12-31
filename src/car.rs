@@ -3,7 +3,16 @@ use crate::{mesh::*, render::View, sim::*, world::*};
 use glam::*;
 use std::f32::consts::*;
 pub const COLORS: [u32; 6] = [0xdf2919, 0x168bdc, 0xffb02a, 0xe6ebec, 0x23ae93, 0x383950];
-pub const CAMERAS: [&str; 4] = ["Chase", "Cockpit", "Hood", "Quarter"];
+pub const CAMERAS: [&str; 8] = [
+    "Chase",
+    "Cockpit",
+    "Hood",
+    "Quarter",
+    "Low chase",
+    "High chase",
+    "Front tracking",
+    "Side tracking",
+];
 pub struct Frame {
     pub car: Car,
     pub pose: Mat4,
@@ -171,7 +180,7 @@ impl Frame {
             m.block(vec3(0., 5.82, 0.), vec3(11.55, 0.34, 0.32), 0x22f2cb);
         }
         match self.mode {
-            0 | 3 => {
+            0 | 3..=7 => {
                 let start = m.vs.len();
                 crate::vehicle::draw(
                     m,
@@ -229,6 +238,14 @@ pub fn camera(
             point(vec3(-3.28, 1.44, 5.46)),
             point(vec3(0., 0.92, 0.04)),
             45.,
+        ),
+        4 => (point(vec3(0., 1.05, 6.7)), point(vec3(0., 0.80, -2.)), 58.),
+        5 => (point(vec3(0., 5.4, 8.5)), point(vec3(0., 0.65, -1.8)), 52.),
+        6 => (point(vec3(2.7, 1.65, -6.8)), point(vec3(0., 0.85, 0.)), 48.),
+        7 => (
+            point(vec3(-7.2, 1.75, 0.9)),
+            point(vec3(0., 0.8, -0.2)),
+            48.,
         ),
         _ => {
             let facing = xyz(fwd(sim.camera), 0.);
