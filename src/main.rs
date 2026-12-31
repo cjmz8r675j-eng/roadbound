@@ -709,6 +709,11 @@ fn start_vr(game: &mut Game) -> Option<vr::Bridge> {
 }
 
 fn main() -> Result<(), String> {
+    // SDL 3.4's HIDAPI Logitech driver has no haptic effects: it takes the G29
+    // away from the IOKit force-feedback service, so springs silently fail.
+    // Keep the G29 on SDL's native IOKit joystick path, which exposes FF.
+    // This must be set before SDL initializes joysticks.
+    sdl2::hint::set("SDL_JOYSTICK_HIDAPI_LG4FF", "0");
     let args = std::env::args().collect::<Vec<_>>();
     let smoke = args.iter().any(|s| s == "--smoke");
     let nav_demo = smoke && args.iter().any(|s| s == "--nav-demo");

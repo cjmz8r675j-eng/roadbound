@@ -39,7 +39,6 @@ impl Feedback {
         self.running
     }
     pub fn open(sdl: &sdl2::Sdl) -> Result<Self, &'static str> {
-        sdl2::hint::set("SDL_JOYSTICK_HIDAPI_LG4FF", "1");
         let joysticks = sdl
             .joystick()
             .map_err(|_| "SDL joystick support unavailable")?;
