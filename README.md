@@ -40,7 +40,7 @@ Press **G** or **F2** to pause and open the wheel panel. Click the tabs, drag th
 | W / S / A / D or arrows | Accelerate, brake, steer left and right |
 | Space | Handbrake |
 | B | Toggle drive and reverse when stopped in Automatic or Paddles mode |
-| C / V | Cycle cameras or paint color |
+| C / V | Cycle eight driving cameras or paint color |
 | X | Cycle player car body (coupe, sedan, hatchback, wagon, SUV, minivan, pickup, roadster) |
 | Z / G | Center wheel or open wheel settings |
 | I | Toggle motor feedback |
@@ -93,6 +93,13 @@ The bridge listens only on the Mac's loopback address. Headset frames use two 76
 With ray tracing on (the default, toggle with **L**), specular rays are traced through a triangle BVH stored in a texture (`src/rays.rs`, `src/trace.glsl`): the player's car paint/glass/chrome, building glass, the wet road and the lake reflect real scene geometry (trees, buildings, traffic, the player car in wet asphalt), plus one extra bounce off glossy hits. The cars also cast a soft ray-traced sun shadow (two jittered sun-disc samples against the car BVH, multiplied over the shadow-map shadows from the world). Output is ACES-tonemapped with a slight saturation lift, vignette and film grain. macOS OpenGL 4.1 has no hardware ray-tracing API, so this is software ray tracing in the fragment shader; a per-pixel diffuse GI ray was measured and removed because miss rays against the 240k-triangle world BVH cost ~100 fps at 2560×1600.
 
 ## Travel
+
+Driving cameras (**C**): Chase, Cockpit, Hood, Quarter, Low chase, High chase,
+Front tracking and Side tracking. Built-in cockpits use a centered driver-seat
+view aligned with the steering wheel, independent of exterior roof height.
+The cabin includes stitched dashboard trim, individual vent louvers, physical
+climate switches and rotary controls, temperature readouts, glovebox detailing
+and perforated door speakers, with class-specific trim finishes.
 
 Press **M**, type a place such as San Francisco or Monaco (or decimal latitude, longitude), then click **Navigate** or **Drive there**. Typing never triggers the actions, so addresses beginning with digits (for example `1 Main St` or `2 World Trade Center`) or containing `N` type normally. **Return** submits the field and navigates once the destination is complete. **Drive there** loads a drivable area around the destination for free driving. **Navigate** requests a driving route from your **current position on a real-world map**; if you are on the offline Azure Pass, first select Drive there to load a starting location. The HUD shows the next turn, road name, distance along the route, approximate time remaining, and an off-route warning. The cockpit touchscreen shows a local route overlay alongside simulated camera views. Guidance updates as you move and requests a new route if you stray from it. These directions use **OSRM/OpenStreetMap**, not Google Maps; online access is required, and they are not intended for real-world driving. **O** toggles autopilot: with an active route it steers, accelerates and brakes along the route to the destination and stops there; with no route it simply drives, keeping to the right-hand lane along the road it is on and slowing for bends, junctions and dead ends. It feeds the same driver inputs as a person, so traffic, physics, damage and wheel feedback still apply. A badge appears on the HUD while it is engaged, and steering, braking or the handbrake takes over. **M** then **Tab** returns to Azure Pass. On a real-world map, **F3** also opens the destination routing screen; **F3**, then **Tab**, clears the route.
 

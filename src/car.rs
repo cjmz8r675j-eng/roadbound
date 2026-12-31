@@ -701,6 +701,123 @@ fn dashboard(m: &mut Mesh) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Physical controls and layered trim, separate from the emissive displays.
+fn cabin_details(m: &mut Mesh, pose: Mat4, vehicle: Vehicle) {
+    m.model = pose;
+    let trim = match vehicle.base() {
+        Vehicle::Suv | Vehicle::Pickup => 0x756454,
+        Vehicle::Minivan | Vehicle::Wagon => 0x65574b,
+        _ => 0x39434c,
+    };
+    // Satin trim blade and a fine stitched seam across the passenger dash.
+    m.kind = METAL;
+    m.block(vec3(0.59, 0.837, -0.37), vec3(0.57, 0.032, 0.016), trim);
+    m.kind = LEATHER;
+    for i in 0..45 {
+        let x = -0.91 + i as f32 * 0.041;
+        m.beam(
+            vec3(x, 0.881, -0.405),
+            vec3(x + 0.018, 0.881, -0.405),
+            0.0014,
+            0.0014,
+            0xafa08c,
+        );
+    }
+    // Outboard vents: recessed housings, metal surrounds, individual louvers.
+    for x in [-0.80, 0.80] {
+        m.kind = METAL;
+        m.block(vec3(x, 0.90, -0.32), vec3(0.20, 0.09, 0.025), 0x77818a);
+        m.kind = DARK;
+        m.block(vec3(x, 0.90, -0.302), vec3(0.184, 0.074, 0.014), 0x080d13);
+        for j in 0..4 {
+            m.kind = METAL;
+            m.block(
+                vec3(x, 0.875 + j as f32 * 0.016, -0.291),
+                vec3(0.17, 0.003, 0.006),
+                0x454f59,
+            );
+        }
+        m.block(vec3(x, 0.90, -0.282), vec3(0.018, 0.026, 0.008), 0x959da4);
+    }
+    // Dedicated climate panel beneath the screen, with temperature readouts,
+    // two knurled rotary controls and a row of tactile switches.
+    m.kind = DARK;
+    m.block(
+        vec3(0.04, 0.683, -0.265),
+        vec3(0.47, 0.096, 0.032),
+        0x10161e,
+    );
+    for x in [-0.14, 0.22] {
+        m.model = pose
+            * Mat4::from_translation(vec3(x, 0.686, -0.235))
+            * Mat4::from_rotation_z(FRAC_PI_2);
+        m.kind = METAL;
+        m.disc(Vec3::ZERO, 0.028, 0.022, 0x8b959e);
+        m.kind = DARK;
+        m.disc(Vec3::X * 0.013, 0.022, 0.008, 0x1d252e);
+        m.model = pose;
+        m.kind = LIGHT;
+        m.block(vec3(x, 0.706, -0.217), vec3(0.002, 0.009, 0.002), 0x65dbe5);
+    }
+    m.kind = LIGHT;
+    for (i, digit) in [2usize, 1, 2, 1].iter().enumerate() {
+        seg7(
+            m,
+            DIGITS[*digit],
+            vec3(-0.075 + i as f32 * 0.052, 0.691, -0.245),
+            0.005,
+            0.011,
+            0.0016,
+            0xbcebf2,
+            0x14232d,
+        );
+    }
+    for i in 0..5 {
+        let x = -0.06 + i as f32 * 0.05;
+        m.kind = METAL;
+        m.block(vec3(x, 0.651, -0.239), vec3(0.036, 0.012, 0.012), 0x55616c);
+    }
+    // Passenger glovebox seam, latch, and perforated door speaker grilles.
+    m.kind = DARK;
+    m.beam(
+        vec3(0.37, 0.66, -0.34),
+        vec3(0.89, 0.66, -0.34),
+        0.002,
+        0.003,
+        0x080c12,
+    );
+    m.kind = METAL;
+    m.block(
+        vec3(0.63, 0.645, -0.326),
+        vec3(0.074, 0.011, 0.01),
+        0x879098,
+    );
+    for side in [-1., 1.] {
+        m.kind = DARK;
+        m.block(
+            vec3(side * 0.97, 0.39, 0.08),
+            vec3(0.023, 0.18, 0.27),
+            0x0c1118,
+        );
+        for row in 0..8 {
+            for col in 0..12 {
+                m.kind = METAL;
+                m.block(
+                    vec3(
+                        side * 0.953,
+                        0.32 + row as f32 * 0.019,
+                        -0.025 + col as f32 * 0.019,
+                    ),
+                    vec3(0.002, 0.003, 0.006),
+                    0x414b56,
+                );
+            }
+        }
+    }
+    m.model = pose;
+    m.kind = 0.;
+}
+
 fn interior(
     m: &mut Mesh,
     w: &World,
@@ -725,6 +842,7 @@ fn interior(
         return;
     }
     dashboard(m);
+    cabin_details(m, pose, vehicle);
 
     // ---- header, pillars, sun visors and mirror ----
     m.kind = LEATHER;
@@ -1358,6 +1476,27 @@ fn interior(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgraded_cabin_and_all_camera_views_are_finite() {
+        let w = crate::world::coast();
+        let sim = Sim::new(&w);
+        for mode in 0..CAMERAS.len() {
+            let frame = camera(&w, &sim, sim.car, mode, COLORS[0], false, 0., (1250, 780));
+            assert!(frame.view.eye.is_finite() && frame.view.vp.is_finite());
+        }
+        for vehicle in [
+            Vehicle::Coupe,
+            Vehicle::Hatchback,
+            Vehicle::Suv,
+            Vehicle::Minivan,
+            Vehicle::Pickup,
+        ] {
+            let mut mesh = Mesh::default();
+            cabin_details(&mut mesh, Mat4::IDENTITY, vehicle);
+            assert!(mesh.vs.len() > 1000);
+            assert!(mesh.vs.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+        }
+    }
     #[test]
     fn cockpit_is_aligned_with_the_shared_driver_seat() {
         for vehicle in [
