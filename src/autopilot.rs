@@ -18,7 +18,7 @@ pub struct Auto {
 }
 
 fn lookahead(speed: f32) -> f32 {
-    (6. + 0.5 * speed.abs()).clamp(6., 18.)
+    (7. + 0.45 * speed.abs()).clamp(7., 28.)
 }
 
 /// Nearest point on a polyline plus a point `look` metres further along it
@@ -94,15 +94,14 @@ fn road_look(w: &World, car: &Car, look: f32) -> Option<(Vec2, Vec2, f32)> {
         let (p, d, width) = w.lane_at(road, want)?;
         let travel = d * sign as f32;
         let target = p + right(travel) * width * 0.218;
-        let rem = if sign > 0 { len - want } else { want };
-        return Some((target, travel, rem.max(0.)));
+        return Some((target, travel, f32::INFINITY));
     }
     let want = s + sign as f32 * look;
     if want >= 0. && want <= len {
         let (p, d, width) = w.lane_at(road, want)?;
         let travel = d * sign as f32;
         let target = p + right(travel) * width * 0.218;
-        return Some((target, travel, (len - want).max(0.)));
+        return Some((target, travel, if sign > 0 { len - s } else { s }));
     }
     let (p, d, _) = w.lane_at(road, if sign > 0 { len - 0.05 } else { 0.05 })?;
     let travel = d * sign as f32;
@@ -175,18 +174,37 @@ impl Auto {
         let steer = ((5.3 * lateral / dist2).atan() / 0.58).clamp(-1., 1.);
         let err_angle = lateral.atan2(ahead.max(0.5));
         // Slow for corners, the approach to the destination, and dead ends.
-        let mut target_v: f32 = if err_angle.abs() > 0.55 {
-            4.0
-        } else if err_angle.abs() > 0.28 {
-            7.0
-        } else if err_angle.abs() > 0.12 {
-            11.0
+        let road = w.near(car.pos).0.road;
+        let cruise: f32 = if w.is_freeway(road) {
+            60.
+        } else if w.city {
+            30.
         } else {
-            16.5
+            38.
         };
+        let preview = (car.speed.abs() * 2.0 + 12.).clamp(18., 95.);
+        let near = if following_route {
+            Some(route_look(route, car.pos, lookahead(car.speed)))
+        } else {
+            road_look(w, car, lookahead(car.speed))
+        };
+        let far = if following_route {
+            Some(route_look(route, car.pos, preview))
+        } else {
+            road_look(w, car, preview)
+        };
+        let path_curve = match (near, far) {
+            (Some((_, a, _)), Some((_, b, _))) => a.dot(b).clamp(-1., 1.).acos() / preview,
+            _ => 0.,
+        };
+        let curvature = (2. * lateral / dist2).abs().max(path_curve);
+        let mut target_v = cruise.min((5.8 / curvature.max(0.0001)).sqrt());
+        if err_angle.abs() > 0.8 {
+            target_v = target_v.min(5.);
+        }
         if let Some(rem) = remaining {
             if following_route {
-                target_v = target_v.min(((rem - 4.).max(0.) * 0.55).min(16.5));
+                target_v = target_v.min((2. * 7. * (rem - 4.).max(0.)).sqrt());
             } else if w.city {
                 // Roll to a stop at a dead end instead of creeping off the road.
                 target_v = if rem < 1.0 {
@@ -207,7 +225,7 @@ impl Auto {
         if arrived {
             brake = 1.;
         } else if err > 0.25 {
-            gas = (0.06 + err * 0.15).clamp(0., 0.85);
+            gas = (0.08 + err * 0.20).clamp(0., 1.);
         } else if err < -0.5 {
             brake = ((-err) * 0.14).clamp(0., 1.);
         }
@@ -221,12 +239,59 @@ impl Auto {
             ..Default::default()
         }
     }
+    pub fn with_traffic(
+        &mut self,
+        w: &World,
+        car: &Car,
+        route: &[Vec2],
+        arrived: bool,
+        traffic: &[Car],
+    ) -> Input {
+        let mut input = self.input(w, car, route, arrived);
+        let f = fwd(car.yaw);
+        for other in traffic {
+            let delta = other.pos - car.pos;
+            let ahead = delta.dot(f);
+            if ahead > 0. && delta.dot(right(f)).abs() < 2.5 {
+                let safe = ((ahead - 7.).max(0.) * 0.65).min(other.speed.abs() + 3.);
+                if car.speed > safe {
+                    input.gas = 0.;
+                    input.brake = input.brake.max(((car.speed - safe) * 0.12).clamp(0., 1.));
+                }
+            }
+        }
+        input
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sim::Sim;
+    #[test]
+    fn freeway_cruise_is_faster_and_still_brakes_for_traffic() {
+        let mut w = World::new("Cruise", true);
+        w.road_with_rules(
+            "Freeway",
+            &[vec2(0., 2000.), vec2(0., -2000.)],
+            13.,
+            true,
+            1,
+            true,
+        );
+        let mut sim = Sim::new(&w);
+        let mut auto = Auto::default();
+        for _ in 0..1440 {
+            let input = auto.input(&w, &sim.car, &[], false);
+            sim.step(&w, input, false);
+        }
+        assert!(sim.car.speed > 45., "cruise speed: {}", sim.car.speed);
+        let mut stopped = Car::default();
+        stopped.pos = sim.car.pos + fwd(sim.car.yaw) * 12.;
+        let input = auto.with_traffic(&w, &sim.car, &[], false, &[stopped]);
+        assert_eq!(input.gas, 0.);
+        assert!(input.brake > 0.5);
+    }
 
     #[test]
     fn road_following_keeps_lane_and_drives_curves() {

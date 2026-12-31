@@ -1181,7 +1181,13 @@ fn main() -> Result<(), String> {
                     &[]
                 };
                 let arrived = game.guidance.as_ref().is_some_and(|g| g.arrived);
-                input = game.auto.input(&game.w, &game.sim.car, route, arrived);
+                input = game.auto.with_traffic(
+                    &game.w,
+                    &game.sim.car,
+                    route,
+                    arrived,
+                    &game.sim.traffic,
+                );
                 if game.auto.done {
                     game.auto.on = false;
                     game.auto.done = false;
