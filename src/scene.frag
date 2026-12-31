@@ -354,7 +354,9 @@ void main(){
     vec3 refl=reflect(-v,norm);
     float spec=max(dot(refl,sun),0.);
     float fr=pow(1.-clamp(dot(norm,v),0.,1.),4.);
-    vec3 direct=vec3(1.15,1.03,.83)*nd*visibility;
+    float golden=(1.-smoothstep(.08,.46,sun.y))*(1.-smoothstep(.60,.98,night));
+    vec3 sunlight=mix(vec3(1.15,1.03,.83),vec3(1.65,.76,.32),golden);
+    vec3 direct=sunlight*nd*visibility;
     vec3 ambient=mix(vec3(.26,.28,.325),vec3(.545,.64,.75),norm.y*.5+.5);
     vec3 c=base*(ambient+direct*.788);
     c=mix(c,base*(vec3(.129,.177,.292)+direct*.105),night);

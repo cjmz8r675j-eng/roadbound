@@ -81,7 +81,7 @@ struct Game {
     mode: usize,
     color: usize,
     night: f32,
-    dusk: bool,
+    dusk: u8,
     traffic: bool,
     sound: bool,
     engine: Engine,
@@ -129,7 +129,7 @@ impl Game {
             mode: 0,
             color: garage.color,
             night: 0.,
-            dusk: false,
+            dusk: 0,
             traffic: true,
             sound: true,
             engine: Engine::load(),
@@ -480,7 +480,8 @@ impl Game {
             K::H => self.hud = !self.hud,
             K::O => self.toggle_autopilot(),
             K::N => {
-                self.dusk = !self.dusk;
+                self.dusk = (self.dusk + 1) % 3;
+                self.toast(["Daylight", "Golden hour", "Night"][self.dusk as usize]);
                 self.set(Menu::Drive);
             }
             K::R => {
@@ -1081,7 +1082,7 @@ fn main() -> Result<(), String> {
             };
             if total == 140 {
                 game.night = 1.;
-                game.dusk = true;
+                game.dusk = 2;
             }
             if total == 132 && !game.w.city {
                 game.sim.car.damage = 0.91;
@@ -1167,7 +1168,8 @@ fn main() -> Result<(), String> {
                 game.sim.step(&game.w, input, game.traffic);
                 game.acc -= DT;
             }
-            game.night += ((game.dusk as u8 as f32) - game.night) * (1. - (-4. * dt).exp());
+            let lighting = [0., 0.48, 1.][game.dusk as usize];
+            game.night += (lighting - game.night) * (1. - (-0.32 * dt).exp());
         }
         if let Some(ff) = &mut game.rig.motor {
             let engage = active && !smoke && game.wheel.fresh();

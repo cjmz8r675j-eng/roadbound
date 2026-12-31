@@ -11,8 +11,13 @@ vec3 environment(vec3 ray,float lod){
     float haze=exp(-abs(elevation)*4.1);
     c=mix(c*vec3(1.08,1.036,1.03),vec3(.68,.765,.80),.23*haze);
     float align=max(0.,dot(ray,sun));
+    float golden=(1.-smoothstep(.08,.46,sun.y))*(1.-smoothstep(.60,.98,night));
+    float horizon=exp(-abs(elevation)*5.);
+    c=mix(c,c*vec3(1.12,.76,.53)+vec3(.20,.055,.012)*horizon,
+        golden*(.40+.25*max(0.,dot(normalize(vec3(ray.x,0.,ray.z)),normalize(vec3(sun.x,0.,sun.z)))))*(1.-overcast*.8));
     c=mix(c,vec3(.59,.63,.67)*(1.+max(ray.y,0.)*.16),overcast*.80*smoothstep(-.14,.17,ray.y));
-    c+=vec3(.99,.79,.55)*(.29*pow(align,13.)+1.4*pow(align,520.))*(1.-overcast*.9);
+    c+=mix(vec3(.99,.79,.55),vec3(1.9,.61,.16),golden)
+        *(.29*pow(align,13.)+1.4*pow(align,520.))*(1.-overcast*.9);
     return mix(c,c*vec3(.087,.142,.246)+vec3(.014,.024,.064)*haze,night);
 }
 vec3 grade(vec3 c,vec2 screen){

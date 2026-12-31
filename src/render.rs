@@ -359,7 +359,7 @@ impl Renderer {
     }
     fn shadow_map(&self, v: &View, dynm: &Mesh) -> Mat4 {
         let g = &self.g;
-        let sun = sun_direction();
+        let sun = sun_direction(v.night);
         let rotation = Mat4::look_at_rh(Vec3::ZERO, -sun, Vec3::Y);
         let unit = 114. / 3072.;
         let center = rotation
@@ -396,7 +396,7 @@ impl Renderer {
         weather: Option<crate::maps::Weather>,
     ) {
         let g = &self.g;
-        let sun = sun_direction();
+        let sun = sun_direction(v.night);
         unsafe {
             g.disable(gl::BLEND);
             g.depth_mask(true);
@@ -647,8 +647,21 @@ pub struct Renderer {
     city: bool,
     stereo: Option<StereoTarget>,
 }
-fn sun_direction() -> Vec3 {
-    vec3(-0.78, 0.84, -0.27).normalize()
+fn sun_direction(phase: f32) -> Vec3 {
+    let t = phase.clamp(0., 1.);
+    vec3(-0.78 + t * 0.18, 0.84 - t * 1.35, -0.27 - t * 0.12).normalize()
+}
+#[cfg(test)]
+mod lighting_tests {
+    use super::*;
+    #[test]
+    fn sun_descends_through_golden_hour_and_below_the_horizon() {
+        let day = sun_direction(0.);
+        let gold = sun_direction(0.48);
+        let night = sun_direction(1.);
+        assert!(day.y > gold.y && gold.y > 0. && night.y < 0.);
+        assert!((gold.length() - 1.).abs() < 1e-5);
+    }
 }
 struct StereoTarget {
     fb: gl::Framebuffer,
