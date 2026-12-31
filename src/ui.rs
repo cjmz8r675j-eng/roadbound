@@ -44,6 +44,13 @@ pub fn vehicle_at(w: f32, h: f32, x: f32, y: f32) -> Option<isize> {
 fn engine_origin(w: f32, h: f32) -> (f32, f32) {
     (w * 0.5 - 132., (h - PAUSE_HEIGHT) * 0.5 + 620.)
 }
+fn hud_scale(w: f32, h: f32) -> f32 {
+    (w / 1250.).min(1.16) + (h / 780.).min(1.) * 0.12
+}
+pub fn autopilot_at(w: f32, h: f32, x: f32, y: f32) -> bool {
+    let scale = hud_scale(w, h);
+    (23. ..=251.).contains(&(x * scale)) && (128. ..=165.).contains(&(y * scale))
+}
 pub fn travel_at(w: f32, h: f32, x: f32, y: f32) -> Option<bool> {
     let left = w * 0.5 - 308. + 36.;
     let top = h * 0.5 - 476. * 0.5 + 138. + 148.;
@@ -61,6 +68,15 @@ pub fn travel_at(w: f32, h: f32, x: f32, y: f32) -> Option<bool> {
 #[cfg(test)]
 mod navigation_menu_tests {
     use super::travel_at;
+    #[test]
+    fn autopilot_button_tracks_hud_scaling() {
+        for (w, h) in [(1250., 760.), (1600., 1000.), (900., 600.)] {
+            let scale = super::hud_scale(w, h);
+            assert!(super::autopilot_at(w, h, 137. / scale, 145. / scale));
+            assert!(!super::autopilot_at(w, h, 137. / scale, 110. / scale));
+            assert!(!super::autopilot_at(w, h, 270. / scale, 145. / scale));
+        }
+    }
     #[test]
     fn travel_buttons_are_distinct_and_bounded() {
         let (w, h) = (1250., 760.);
@@ -327,7 +343,7 @@ impl Ui {
         let c = sim.car;
         // Keep the driving UI small on large displays, leaving menu sizes unchanged.
         let original = (self.w, self.h);
-        let scale = (self.w / 1250.).min(1.16) + (self.h / 780.).min(1.) * 0.12;
+        let scale = hud_scale(self.w, self.h);
         self.w *= scale;
         self.h *= scale;
         let x = self.w;
@@ -372,10 +388,26 @@ impl Ui {
             self.panel(23., 93., 131., 29., 9., INK, 0.84);
             self.center(88.5, 100., label, 14., if active { MINT } else { GOLD });
         }
-        if autopilot {
-            self.panel(23., 128., 131., 29., 9., INK, 0.84);
-            self.center(88.5, 135., "AUTOPILOT", 14., MINT);
-        }
+        self.panel(
+            23.,
+            128.,
+            228.,
+            37.,
+            9.,
+            if autopilot { 0x185a51 } else { INK },
+            0.94,
+        );
+        self.center(
+            137.,
+            140.,
+            if autopilot {
+                "DISENGAGE AUTOPILOT  [O]"
+            } else {
+                "ENGAGE AUTOPILOT  [O]"
+            },
+            14.,
+            if autopilot { MINT } else { WHITE },
+        );
         self.panel(x - 278., 22., 255., 43., 12., INK, 0.8);
         self.text(
             x - 259.,

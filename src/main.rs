@@ -907,6 +907,18 @@ fn main() -> Result<(), String> {
                     x,
                     y,
                     ..
+                } if game.menu == Menu::Drive && game.hud => {
+                    let (lx, ly) =
+                        game.pointer_logical(x, y, window.size(), window.drawable_size());
+                    if ui::autopilot_at(ui.w, ui.h, lx, ly) {
+                        game.toggle_autopilot();
+                    }
+                }
+                Event::MouseButtonDown {
+                    mouse_btn: MouseButton::Left,
+                    x,
+                    y,
+                    ..
                 } if game.menu == Menu::Wheel => {
                     let (x, y) = game.pointer_logical(x, y, window.size(), window.drawable_size());
                     game.wheel_click(
