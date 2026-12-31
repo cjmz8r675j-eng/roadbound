@@ -529,7 +529,11 @@ impl Game {
                         self.sim.car.toggle_automatic_reverse()
                     };
                     self.toast(if reverse {
-                        "Reverse   /   Press gas to back up"
+                        if self.wheel.live.is_some() {
+                            "Reverse   /   Press gas to back up"
+                        } else {
+                            "Reverse   /   Hold S or Down to back up"
+                        }
                     } else {
                         "Drive"
                     });
@@ -1075,6 +1079,7 @@ fn main() -> Result<(), String> {
         if down(S::S, S::Down) {
             input.brake = 1.;
         }
+        input.direction_keys = down(S::W, S::Up) || down(S::S, S::Down);
         input.hand |= keys.is_scancode_pressed(S::Space);
         if smoke {
             // Frames 50..=88 hold gas and brake together for a burnout demo.

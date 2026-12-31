@@ -9,6 +9,7 @@ pub struct Input {
     pub brake: f32,
     pub hand: bool,
     pub keys: bool,
+    pub direction_keys: bool,
     pub gate: Option<Gate>,
     pub clutch: f32,
     pub five_speed: bool,
@@ -61,6 +62,7 @@ pub struct Car {
     pub neutral: bool,
     clutch: f32,
     five_speed: bool,
+    reverse_hold: f32,
 }
 /// One tire-smoke puff drifting up and back from the rear wheels.
 #[derive(Clone, Copy)]
@@ -86,6 +88,42 @@ pub fn diff(a: f32, b: f32) -> f32 {
     (a - b + PI).rem_euclid(TAU) - PI
 }
 impl Car {
+    fn keyboard_direction(&mut self, input: &mut Input) {
+        if !input.direction_keys
+            || input.gate.is_some()
+            || input.hand
+            || (input.gas > 0. && input.brake > 0.)
+        {
+            self.reverse_hold = 0.;
+            return;
+        }
+        if input.brake > 0. && input.gas == 0. {
+            if !self.rev {
+                if self.speed.abs() < 0.2 {
+                    self.reverse_hold += DT;
+                } else {
+                    self.reverse_hold = 0.;
+                }
+                if self.reverse_hold >= 0.35 {
+                    self.rev = true;
+                }
+            }
+            if self.rev {
+                input.gas = input.brake;
+                input.brake = 0.;
+            }
+        } else if input.gas > 0. && self.rev {
+            if self.speed.abs() < 0.2 {
+                self.rev = false;
+                self.reverse_hold = 0.;
+            } else {
+                input.brake = input.gas;
+                input.gas = 0.;
+            }
+        } else {
+            self.reverse_hold = 0.;
+        }
+    }
     fn support(&self, direction: Vec2) -> f32 {
         let f = fwd(self.yaw);
         let r = right(f);
@@ -605,7 +643,7 @@ impl Sim {
             ..self.car
         }
     }
-    pub fn step(&mut self, w: &World, i: Input, traffic: bool) {
+    pub fn step(&mut self, w: &World, mut i: Input, traffic: bool) {
         self.clock += DT;
         self.particles.step(w);
         self.traffic.clear();
@@ -799,6 +837,7 @@ impl Sim {
         c.impact_cooldown = (c.impact_cooldown - DT).max(0.);
         c.gearbox_drag = (c.gearbox_drag - 34. * DT).max(0.);
         c.select_gate(i.gate, i.clutch, i.five_speed);
+        c.keyboard_direction(&mut i);
         let engagement = c.clutch_engagement();
         let shift_drag = c.gearbox_drag * engagement;
         let (seg, near, dist) = w.near(c.pos);
@@ -1187,6 +1226,37 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keyboard_brakes_before_reversing_and_returns_to_drive() {
+        let w = straight();
+        let mut sim = Sim::new(&w);
+        sim.car.speed = 15.;
+        let back = Input {
+            brake: 1.,
+            direction_keys: true,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            sim.step(&w, back, false);
+        }
+        assert!(!sim.car.rev && sim.car.speed > 0.);
+        for _ in 0..240 {
+            sim.step(&w, back, false);
+        }
+        assert!(sim.car.rev && sim.car.speed < -2.);
+        for _ in 0..240 {
+            sim.step(
+                &w,
+                Input {
+                    gas: 1.,
+                    direction_keys: true,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert!(!sim.car.rev && sim.car.speed > 2.);
+    }
     #[test]
     fn thousand_kmh_limit_and_high_grip_emergency_braking() {
         let w = straight();
