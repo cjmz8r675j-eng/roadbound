@@ -14,6 +14,7 @@ mod rays;
 mod render;
 mod rig;
 mod sim;
+mod softbody;
 mod ui;
 mod vehicle;
 mod vr;
