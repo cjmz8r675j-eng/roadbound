@@ -162,6 +162,7 @@ impl Frame {
             fx.puff(p.pos, side, up, size, gray, alpha, p.seed);
         }
         fx.kind = 0.;
+        sim.particles.draw(m, fx, self.view.eye, self.car.pos);
         for &t in &sim.traffic {
             let d = t.pos.distance(self.car.pos);
             if d < 295. {

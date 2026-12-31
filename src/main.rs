@@ -8,6 +8,7 @@ mod feedback;
 mod garage;
 mod maps;
 mod mesh;
+mod particles;
 mod ped;
 mod rays;
 mod render;

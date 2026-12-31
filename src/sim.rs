@@ -463,6 +463,7 @@ pub struct Sim {
     wrecks: std::collections::HashMap<usize, Car>,
     /// Live tire smoke and rubber marks left behind by burnouts.
     pub smoke: Vec<Smoke>,
+    pub particles: crate::particles::System,
     pub skids: Vec<Skid>,
     smoke_acc: f32,
     skid_prev: [Option<Vec2>; 2],
@@ -498,6 +499,7 @@ impl Sim {
             npc: city_npc(w),
             wrecks: Default::default(),
             smoke: vec![],
+            particles: Default::default(),
             skids: vec![],
             smoke_acc: 0.,
             skid_prev: [None; 2],
@@ -518,6 +520,7 @@ impl Sim {
         self.last = self.car;
         self.camera = self.car.yaw;
         self.smoke.clear();
+        self.particles.clear();
         self.skids.clear();
         self.skid_prev = [None; 2];
         self.wrecks.clear();
@@ -542,6 +545,7 @@ impl Sim {
     }
     pub fn step(&mut self, w: &World, i: Input, traffic: bool) {
         self.clock += DT;
+        self.particles.step(w);
         self.traffic.clear();
         if traffic && !w.city {
             for j in 0..18 {
@@ -1076,6 +1080,10 @@ impl Sim {
                     self.race = false;
                 }
             }
+        }
+        self.particles.trail(w, *c, self.wet, self.off);
+        if c.hit_speed > 0. {
+            self.particles.crash(w, *c);
         }
     }
 }

@@ -54,7 +54,7 @@ void main(){
     vec3 norm=normalize(n);
     if(dot(norm,v)<0.)norm=-norm;
     int m=int(mat+.5);
-    if(m==25){
+    if(m==25||m==27){
         // Blended tire-smoke puff: the normal channel carries billboard corner
         // coordinates (x, y) and opacity (z); uv.x is the per-puff seed.
         vec2 q=n.xy;
@@ -67,6 +67,7 @@ void main(){
         vec3 amb=mix(vec3(.27,.29,.33),vec3(.56,.65,.76),.7);
         vec3 sc=tint*(amb+vec3(1.15,1.03,.83)*.30);
         sc=mix(sc,vec3(.129,.177,.292)+tint*.045,night);
+        if(m==27)sc=mix(sc,environment(normalize(eye-point),2.),.35);
         vec3 fogC=mix(vec3(.65,.73,.797),vec3(.07,.113,.186),night);
         float ff=1.-exp(-max(d-12.,0.)*(.00151+night*.0011));
         sc=mix(sc,fogC,ff*.85);
