@@ -13,6 +13,16 @@ pub const CAMERAS: [&str; 8] = [
     "Front tracking",
     "Side tracking",
 ];
+// Built-in bodies share the dashboard and seat hard points. Exterior roof
+// height is not the driver's eye position; custom cars retain their own setup.
+fn cockpit_eye(vehicle: Vehicle) -> Vec3 {
+    let height = if matches!(vehicle, Vehicle::Custom(_)) {
+        vehicle.eye_height()
+    } else {
+        1.19
+    };
+    vec3(-0.32, height, 0.36)
+}
 pub struct Frame {
     pub car: Car,
     pub pose: Mat4,
@@ -25,8 +35,7 @@ pub struct Frame {
 }
 impl Frame {
     pub fn vr_view(&self, eye: crate::vr::Eye) -> View {
-        let seat =
-            self.pose * Mat4::from_translation(vec3(-0.32, self.vehicle.eye_height(), 0.306));
+        let seat = self.pose * Mat4::from_translation(cockpit_eye(self.vehicle));
         let camera = seat * Mat4::from_rotation_translation(eye.rotation, eye.offset);
         View {
             eye: camera.transform_point3(Vec3::ZERO),
@@ -223,12 +232,11 @@ pub fn camera(
     let v = c.speed.abs();
     let (eye, at, fov) = match mode {
         1 => {
-            let eye = point(vec3(-0.32, sim.vehicle.eye_height(), 0.306));
-            // Bias the view toward the centre display and driver cluster while
-            // keeping the road and horizon in frame on the left. Offsets are
-            // car-local so the framing stays fixed through corners.
-            let side = pose.transform_vector3(Vec3::X);
-            (eye, eye + dir * 12. + side * 1.55 - Vec3::Y * 2.40, 74.)
+            let eye = point(cockpit_eye(sim.vehicle));
+            // Look straight over the steering-wheel centre, not diagonally
+            // toward the passenger display. Keep pitch car-local on slopes.
+            let up = pose.transform_vector3(Vec3::Y);
+            (eye, eye + dir * 12. - up * 1.15, 78.)
         }
         2 => {
             let eye = point(vec3(0., sim.vehicle.eye_height() - 0.09, -0.68));
@@ -1350,6 +1358,21 @@ fn interior(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cockpit_is_aligned_with_the_shared_driver_seat() {
+        for vehicle in [
+            Vehicle::Coupe,
+            Vehicle::Hatchback,
+            Vehicle::Suv,
+            Vehicle::Minivan,
+            Vehicle::Pickup,
+        ] {
+            let eye = cockpit_eye(vehicle);
+            assert_eq!(eye.x, -0.32);
+            assert!((eye.y - 0.884) > 0.28 && (eye.y - 0.884) < 0.35);
+            assert!(eye.z > 0.3);
+        }
+    }
     #[test]
     fn route_map_lines_clip_to_the_panel() {
         let lo = vec2(0., 0.);
