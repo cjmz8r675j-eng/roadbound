@@ -93,9 +93,45 @@ const TOP: [Vec3; 14] = [
     vec3(0.934, 0.805, 0.),
     vec3(0.955, 0.805, 0.),
 ];
-fn hull(u: f32, v: f32, side: f32) -> Vec3 {
-    let Vec3 { x: z, y: w, z: h } = through(&SIDE, v);
-    let Vec3 { x: top, y: r, .. } = through(&TOP, v);
+/// Shared design language for every Roadbound body. Each class supplies its
+/// own lengthwise stations (silhouette) and glazing ranges, but reuses the
+/// coupe's surfacing, lamp signatures, bumpers, plate and trim.
+pub struct Spec {
+    pub side: [Vec3; 14],
+    pub top: [Vec3; 14],
+    /// Rear glass range in station units.
+    pub back: (f32, f32),
+    pub windshield: (f32, f32),
+    pub wind_a: f32,
+    pub window: (f32, f32),
+    /// Station gap painted as the B pillar.
+    pub pillar: (f32, f32),
+    pub back_a: f32,
+    /// Glass band on the rear panel; `None` gives a solid tailgate/deck.
+    pub rear_glass: Option<(f32, f32)>,
+    /// Station range and surface band treated as an open load bed.
+    pub bed: Option<(f32, f32)>,
+    pub lip: bool,
+    /// Rear fascia scale and offset: x = width, y = height, z = length.
+    pub rear: Vec3,
+}
+pub const COUPE: Spec = Spec {
+    side: SIDE,
+    top: TOP,
+    back: (7.86, 10.94),
+    windshield: (4.04, 5.17),
+    wind_a: 2.98,
+    window: (4.05, 8.77),
+    pillar: (6.87, 7.06),
+    back_a: 2.83,
+    rear_glass: Some((0.59, 0.77)),
+    bed: None,
+    lip: true,
+    rear: Vec3::new(1., 1., 0.),
+};
+fn hull(s: &Spec, u: f32, v: f32, side: f32) -> Vec3 {
+    let Vec3 { x: z, y: w, z: h } = through(&s.side, v);
+    let Vec3 { x: top, y: r, .. } = through(&s.top, v);
     let height = (top - h).max(0.);
     let crown = height * 0.093 + 0.018;
     let arch = ((z.abs() - 1.39).abs() / 0.53).min(1.);
@@ -120,6 +156,30 @@ fn hull(u: f32, v: f32, side: f32) -> Vec3 {
     );
     let bend = (0.125 * (v - 11.).clamp(0., 1.) - 0.14 * (1. - v).max(0.)) * p.x.powi(4);
     vec3(side * p.x, p.y, z - bend)
+}
+fn hull_material(s: &Spec, a: f32, b: f32, paint: u32) -> (f32, u32) {
+    if let Some((b0, b1)) = s.bed
+        && b > b0
+        && b < b1
+    {
+        // Open load bed: dark spray-in liner across the floor, painted rails.
+        if a < 3.25 {
+            return (0., 0x20262d);
+        }
+        return (PAINT, paint);
+    }
+    let back = s.back.1 > s.back.0 && (s.back.0..s.back.1).contains(&b) && a < s.back_a;
+    let windshield = (s.windshield.0..s.windshield.1).contains(&b) && a < s.wind_a;
+    let window = (s.window.0..s.window.1).contains(&b) && (3.86..5.).contains(&a);
+    if back || windshield || window {
+        if a > 2.63 && a < 3. || window && (s.pillar.0..s.pillar.1).contains(&b) {
+            (0., 0x0e1013)
+        } else {
+            (GLASS, 0x121c23)
+        }
+    } else {
+        (PAINT, paint)
+    }
 }
 fn rear_z(x: f32, y: f32) -> f32 {
     2.227 - 0.125 * x.powi(4) + 0.051 * (1. - ((y - 0.585) * 2.7).powi(2))
@@ -147,7 +207,7 @@ fn strip(
         |_, _| (kind, rgb),
     );
 }
-fn rear(m: &mut Mesh, paint: u32, brake: bool) {
+fn rear(m: &mut Mesh, s: &Spec, paint: u32, brake: bool) {
     shell(
         m,
         56,
@@ -164,7 +224,7 @@ fn rear(m: &mut Mesh, paint: u32, brake: bool) {
             let x = (u * 2. - 1.).abs();
             if v < 0.17 + 0.079 * x {
                 (0., 0x151619)
-            } else if (0.59..0.77).contains(&v) {
+            } else if s.rear_glass.is_some_and(|(a, b)| (a..b).contains(&v)) {
                 (GLASS, 0x251311)
             } else {
                 (PAINT, paint)
@@ -278,20 +338,22 @@ fn rear(m: &mut Mesh, paint: u32, brake: bool) {
             );
         }
         // Sculpted lip integrated into the rear deck.
-        shell(
-            m,
-            32,
-            6,
-            |u, v| {
-                let x = side * u * 0.927;
-                vec3(
-                    x,
-                    0.946 + 0.036 * v - 0.018 * x * x,
-                    2.061 + 0.186 * v - 0.124 * x.powi(4),
-                )
-            },
-            |_, _| (PAINT, paint),
-        );
+        if s.lip {
+            shell(
+                m,
+                32,
+                6,
+                |u, v| {
+                    let x = side * u * 0.927;
+                    vec3(
+                        x,
+                        0.946 + 0.036 * v - 0.018 * x * x,
+                        2.061 + 0.186 * v - 0.124 * x.powi(4),
+                    )
+                },
+                |_, _| (PAINT, paint),
+            );
+        }
     }
     m.kind = 0.;
     m.block(vec3(0., 0.463, 2.28), vec3(0.571, 0.169, 0.039), 0x101116);
@@ -334,8 +396,28 @@ fn rear(m: &mut Mesh, paint: u32, brake: bool) {
     }
 }
 pub fn draw(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool) {
+    draw_spec(m, pose, c, paint, brake, &COUPE);
+}
+/// Draw any body that shares the coupe's design language. `s` only changes
+/// the silhouette and glazing layout; the fascia, lamps, plate and bumper
+/// geometry stay recognisably the same family.
+pub fn draw_spec(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool, s: &Spec) {
     m.model = pose;
-    rear(m, paint, brake);
+    // Rear fascia, scaled to the class tailgate width and height.
+    m.model = pose
+        * Mat4::from_translation(vec3(0., 0.14, s.rear.z))
+        * Mat4::from_scale(vec3(s.rear.x, s.rear.y, 1.))
+        * Mat4::from_translation(vec3(0., -0.14, 0.));
+    rear(m, s, paint, brake);
+    m.model = pose;
+    // Front fascia follows the nose height and width of the class.
+    let fws = s.side[0].y / 0.785;
+    let fhs = (s.top[0].x - 0.149) / (0.59 - 0.149);
+    let fdz = s.side[0].x + 2.30;
+    m.model = pose
+        * Mat4::from_translation(vec3(0., 0.149, fdz))
+        * Mat4::from_scale(vec3(fws, fhs, 1.))
+        * Mat4::from_translation(vec3(0., -0.149, 0.));
     m.kind = 0.;
     shell(
         m,
@@ -384,49 +466,47 @@ pub fn draw(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool) {
             );
         }
     }
-    m.block(vec3(0., 0.292, 0.), vec3(1.72, 0.28, 4.31), 0x111215);
+    m.model = pose;
+    // Undertray and sills follow the class wheelbase and overhangs instead of
+    // the coupe's span, so short hatches keep a clean tail and trucks a long
+    // underbody.
+    let (under_front, under_rear) = (s.side[0].x + 0.144, s.side[13].x - 0.043);
+    m.block(
+        vec3(0., 0.292, (under_front + under_rear) * 0.5),
+        vec3(1.72 * (s.side[6].y / 0.937), 0.28, under_rear - under_front),
+        0x111215,
+    );
     for side in [-1., 1.] {
         shell(
             m,
             44,
             104,
-            |u, v| hull(u * 11., v * 13., side),
-            |u, v| {
-                let a = u * 11.;
-                let b = v * 13.;
-                let back = (7.86..10.94).contains(&b) && a < 2.83;
-                let windshield = (4.04..5.17).contains(&b) && a < 2.98;
-                let window = (4.05..8.77).contains(&b) && (3.86..5.).contains(&a);
-                if back || windshield || window {
-                    if a > 2.63 && a < 3. || window && (6.87..7.06).contains(&b) {
-                        (0., 0x0e1013)
-                    } else {
-                        (GLASS, 0x121c23)
-                    }
-                } else {
-                    (PAINT, paint)
-                }
-            },
+            |u, v| hull(s, u * 11., v * 13., side),
+            |u, v| hull_material(s, u * 11., v * 13., paint),
         );
         // Heated glass traces and center stop lamp.
-        for j in 0..9 {
-            let v = 8.2 + j as f32 * 0.31;
-            shell(
-                m,
-                12,
-                1,
-                |a, b| hull(a * 2.68, v + b * 0.011, side) + Vec3::Y * 0.002,
-                |_, _| (0., 0x423933),
-            );
-        }
-        if brake {
-            shell(
-                m,
-                12,
-                2,
-                |a, b| hull(a * 0.81, 8.01 + b * 0.104, side) + Vec3::Y * 0.004,
-                |_, _| (LIGHT, 0xff2a14),
-            );
+        if s.back.1 > s.back.0 {
+            let t0 = s.back.0 + 0.34;
+            let step = ((s.back.1 - 0.26) - t0) / 8.;
+            for j in 0..9 {
+                let v = t0 + j as f32 * step;
+                shell(
+                    m,
+                    12,
+                    1,
+                    |a, b| hull(s, a * 2.68, v + b * 0.011, side) + Vec3::Y * 0.002,
+                    |_, _| (0., 0x423933),
+                );
+            }
+            if brake {
+                shell(
+                    m,
+                    12,
+                    2,
+                    |a, b| hull(s, a * 0.81, s.back.0 + 0.15 + b * 0.104, side) + Vec3::Y * 0.004,
+                    |_, _| (LIGHT, 0xff2a14),
+                );
+            }
         }
         m.kind = 0.;
         m.block(

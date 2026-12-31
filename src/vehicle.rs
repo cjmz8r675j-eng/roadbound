@@ -1,364 +1,530 @@
-//! Shared coupe-derived sculpting for the selectable road-car classes.
-//! Every non-coupe body starts from the original coupe's smooth spline shell,
-//! glazing, lamps and wheels, then gets a class-specific proportional and
-//! roofline transformation. This keeps the same surface quality across the
-//! garage instead of mixing one detailed body with simple box-built panels.
-use crate::{garage::Vehicle, mesh::*, sim::Car as SimCar};
+//! Selectable road-car classes built as a coupe design family. Every body uses
+//! the coupe's sculpted hull, full-width front and rear light bars, tinted lamp
+//! housings, diffuser, exhausts, plate and mirrors, but each class supplies its
+//! own roofline, tail, glazing layout and load area so the silhouettes read as
+//! genuinely different vehicles rather than scaled coupes.
+use crate::{
+    coupe::{self, Spec},
+    garage::Vehicle,
+    mesh::*,
+    sim::Car as SimCar,
+};
 use glam::*;
 
-struct Look {
-    sx: f32,
-    sy: f32,
-    sz: f32,
-    /// Extra roof height, and the scaled-z range over which it fades in/out.
-    lift: f32,
-    from: f32,
-    full: f32,
-    to: f32,
-    tail: f32,
-    /// Extra front roof lift (one-box minivan profile).
-    nose_lift: f32,
-    /// Pickup: scaled-z where the cab ends and the cargo bed begins.
-    bed: Option<f32>,
-    roadster: bool,
-}
+const SEDAN: Spec = Spec {
+    side: [
+        vec3(-2.30, 0.785, 0.566),
+        vec3(-2.18, 0.907, 0.675),
+        vec3(-1.85, 0.977, 0.760),
+        vec3(-1.39, 1.010, 0.858),
+        vec3(-0.90, 0.980, 0.845),
+        vec3(-0.23, 0.955, 0.860),
+        vec3(0.15, 0.950, 0.870),
+        vec3(0.56, 0.975, 0.885),
+        vec3(0.88, 1.015, 0.920),
+        vec3(1.21, 1.050, 0.965),
+        vec3(1.53, 1.062, 0.965),
+        vec3(1.78, 1.045, 0.940),
+        vec3(2.028, 1.010, 0.925),
+        vec3(2.198, 0.970, 0.930),
+    ],
+    top: [
+        vec3(0.590, 0.600, 0.),
+        vec3(0.680, 0.670, 0.),
+        vec3(0.749, 0.715, 0.),
+        vec3(0.805, 0.746, 0.),
+        vec3(0.874, 0.801, 0.),
+        vec3(1.310, 0.660, 0.),
+        vec3(1.400, 0.665, 0.),
+        vec3(1.410, 0.670, 0.),
+        vec3(1.385, 0.680, 0.),
+        vec3(1.260, 0.700, 0.),
+        vec3(1.075, 0.745, 0.),
+        vec3(1.015, 0.775, 0.),
+        vec3(1.000, 0.800, 0.),
+        vec3(1.000, 0.800, 0.),
+    ],
+    back: (8.15, 10.55),
+    windshield: (4.04, 5.18),
+    wind_a: 3.0,
+    window: (4.05, 8.45),
+    pillar: (6.55, 6.76),
+    back_a: 2.9,
+    rear_glass: Some((0.59, 0.77)),
+    bed: None,
+    lip: true,
+    rear: Vec3::new(1.004, 1.055, 0.),
+};
 
-fn look(kind: Vehicle) -> Look {
-    let mut l = Look {
-        sx: 1.,
-        sy: 1.,
-        sz: 1.,
-        lift: 0.,
-        from: 0.,
-        full: 0.,
-        to: 0.,
-        tail: 0.,
-        nose_lift: 0.,
-        bed: None,
-        roadster: false,
-    };
+const HATCHBACK: Spec = Spec {
+    side: [
+        vec3(-2.30, 0.785, 0.566),
+        vec3(-2.18, 0.907, 0.675),
+        vec3(-1.85, 0.977, 0.760),
+        vec3(-1.39, 1.005, 0.850),
+        vec3(-0.90, 0.975, 0.840),
+        vec3(-0.23, 0.950, 0.850),
+        vec3(0.15, 0.945, 0.860),
+        vec3(0.56, 0.970, 0.875),
+        vec3(0.88, 1.010, 0.900),
+        vec3(1.21, 1.040, 0.945),
+        vec3(1.36, 1.035, 0.950),
+        vec3(1.60, 1.020, 0.950),
+        vec3(1.81, 0.990, 0.945),
+        vec3(1.95, 0.945, 0.945),
+    ],
+    top: [
+        vec3(0.590, 0.600, 0.),
+        vec3(0.680, 0.670, 0.),
+        vec3(0.749, 0.715, 0.),
+        vec3(0.805, 0.746, 0.),
+        vec3(0.874, 0.801, 0.),
+        vec3(1.360, 0.660, 0.),
+        vec3(1.440, 0.665, 0.),
+        vec3(1.450, 0.670, 0.),
+        vec3(1.430, 0.675, 0.),
+        vec3(1.385, 0.700, 0.),
+        vec3(1.290, 0.735, 0.),
+        vec3(1.130, 0.780, 0.),
+        vec3(1.020, 0.800, 0.),
+        vec3(0.985, 0.800, 0.),
+    ],
+    back: (8.9, 11.55),
+    windshield: (4.04, 5.18),
+    wind_a: 3.0,
+    window: (4.05, 9.10),
+    pillar: (6.40, 6.62),
+    back_a: 2.86,
+    rear_glass: Some((0.55, 0.78)),
+    bed: None,
+    lip: false,
+    rear: Vec3::new(0.978, 1.037, -0.248),
+};
+
+const WAGON: Spec = Spec {
+    side: [
+        vec3(-2.30, 0.785, 0.566),
+        vec3(-2.18, 0.907, 0.675),
+        vec3(-1.85, 0.977, 0.760),
+        vec3(-1.39, 1.010, 0.860),
+        vec3(-0.90, 0.985, 0.850),
+        vec3(-0.23, 0.960, 0.865),
+        vec3(0.15, 0.955, 0.875),
+        vec3(0.56, 0.980, 0.890),
+        vec3(0.88, 1.020, 0.925),
+        vec3(1.21, 1.055, 0.970),
+        vec3(1.50, 1.060, 0.970),
+        vec3(1.80, 1.055, 0.965),
+        vec3(2.10, 1.030, 0.955),
+        vec3(2.30, 0.975, 0.945),
+    ],
+    top: [
+        vec3(0.590, 0.600, 0.),
+        vec3(0.680, 0.670, 0.),
+        vec3(0.749, 0.715, 0.),
+        vec3(0.805, 0.746, 0.),
+        vec3(0.874, 0.801, 0.),
+        vec3(1.350, 0.660, 0.),
+        vec3(1.430, 0.665, 0.),
+        vec3(1.440, 0.670, 0.),
+        vec3(1.430, 0.675, 0.),
+        vec3(1.415, 0.690, 0.),
+        vec3(1.400, 0.720, 0.),
+        vec3(1.370, 0.770, 0.),
+        vec3(1.190, 0.800, 0.),
+        vec3(1.010, 0.805, 0.),
+    ],
+    back: (10.55, 12.85),
+    windshield: (4.04, 5.18),
+    wind_a: 3.0,
+    window: (4.05, 10.45),
+    pillar: (6.50, 6.72),
+    back_a: 2.88,
+    rear_glass: Some((0.58, 0.78)),
+    bed: None,
+    lip: false,
+    rear: Vec3::new(1.009, 1.067, 0.102),
+};
+
+const SUV: Spec = Spec {
+    side: [
+        vec3(-2.30, 0.790, 0.575),
+        vec3(-2.18, 0.925, 0.688),
+        vec3(-1.85, 1.010, 0.788),
+        vec3(-1.39, 1.050, 0.888),
+        vec3(-0.90, 1.025, 0.895),
+        vec3(-0.23, 1.000, 0.910),
+        vec3(0.15, 0.995, 0.920),
+        vec3(0.56, 1.020, 0.935),
+        vec3(0.88, 1.055, 0.960),
+        vec3(1.21, 1.080, 0.985),
+        vec3(1.53, 1.080, 0.985),
+        vec3(1.78, 1.055, 0.972),
+        vec3(2.028, 1.015, 0.962),
+        vec3(2.198, 0.985, 0.958),
+    ],
+    top: [
+        vec3(0.610, 0.600, 0.),
+        vec3(0.725, 0.670, 0.),
+        vec3(0.820, 0.715, 0.),
+        vec3(0.930, 0.746, 0.),
+        vec3(0.920, 0.801, 0.),
+        vec3(1.620, 0.690, 0.),
+        vec3(1.730, 0.700, 0.),
+        vec3(1.740, 0.705, 0.),
+        vec3(1.720, 0.705, 0.),
+        vec3(1.700, 0.700, 0.),
+        vec3(1.700, 0.720, 0.),
+        vec3(1.630, 0.780, 0.),
+        vec3(1.380, 0.810, 0.),
+        vec3(1.080, 0.820, 0.),
+    ],
+    back: (10.75, 12.95),
+    windshield: (4.04, 5.28),
+    wind_a: 3.0,
+    window: (4.05, 10.50),
+    pillar: (6.55, 6.78),
+    back_a: 2.92,
+    rear_glass: Some((0.56, 0.78)),
+    bed: None,
+    lip: false,
+    rear: Vec3::new(1.020, 1.153, 0.),
+};
+
+const MINIVAN: Spec = Spec {
+    side: [
+        vec3(-2.30, 0.800, 0.585),
+        vec3(-2.18, 0.940, 0.700),
+        vec3(-1.85, 1.030, 0.800),
+        vec3(-1.39, 1.065, 0.895),
+        vec3(-0.90, 1.050, 0.905),
+        vec3(-0.23, 1.030, 0.920),
+        vec3(0.15, 1.025, 0.930),
+        vec3(0.56, 1.045, 0.940),
+        vec3(0.88, 1.075, 0.960),
+        vec3(1.21, 1.090, 0.980),
+        vec3(1.53, 1.080, 0.975),
+        vec3(1.78, 1.060, 0.965),
+        vec3(2.12, 1.030, 0.960),
+        vec3(2.36, 0.995, 0.955),
+    ],
+    top: [
+        vec3(0.630, 0.600, 0.),
+        vec3(0.760, 0.675, 0.),
+        vec3(0.865, 0.725, 0.),
+        vec3(0.935, 0.760, 0.),
+        vec3(1.030, 0.820, 0.),
+        vec3(1.520, 0.700, 0.),
+        vec3(1.680, 0.705, 0.),
+        vec3(1.700, 0.705, 0.),
+        vec3(1.690, 0.700, 0.),
+        vec3(1.670, 0.690, 0.),
+        vec3(1.620, 0.710, 0.),
+        vec3(1.560, 0.770, 0.),
+        vec3(1.300, 0.820, 0.),
+        vec3(1.070, 0.830, 0.),
+    ],
+    back: (10.75, 12.93),
+    windshield: (3.70, 5.15),
+    wind_a: 3.0,
+    window: (3.95, 10.55),
+    pillar: (5.90, 6.15),
+    back_a: 2.92,
+    rear_glass: Some((0.55, 0.78)),
+    bed: None,
+    lip: false,
+    rear: Vec3::new(1.030, 1.141, 0.162),
+};
+
+const PICKUP: Spec = Spec {
+    side: [
+        vec3(-2.30, 0.790, 0.575),
+        vec3(-2.18, 0.925, 0.688),
+        vec3(-1.85, 1.010, 0.788),
+        vec3(-1.39, 1.050, 0.888),
+        vec3(-0.90, 1.025, 0.895),
+        vec3(-0.23, 1.000, 0.910),
+        vec3(0.15, 0.995, 0.920),
+        vec3(0.56, 1.020, 0.935),
+        vec3(0.88, 1.040, 0.955),
+        vec3(1.21, 1.055, 0.965),
+        vec3(1.53, 1.060, 0.975),
+        vec3(1.78, 1.060, 0.980),
+        vec3(2.12, 1.055, 0.985),
+        vec3(2.42, 1.035, 0.985),
+    ],
+    top: [
+        vec3(0.610, 0.600, 0.),
+        vec3(0.725, 0.670, 0.),
+        vec3(0.820, 0.715, 0.),
+        vec3(0.930, 0.746, 0.),
+        vec3(0.920, 0.801, 0.),
+        vec3(1.480, 0.690, 0.),
+        vec3(1.600, 0.705, 0.),
+        vec3(1.610, 0.710, 0.),
+        vec3(1.600, 0.700, 0.),
+        vec3(1.060, 0.840, 0.),
+        vec3(1.040, 0.850, 0.),
+        vec3(1.040, 0.850, 0.),
+        vec3(1.040, 0.850, 0.),
+        vec3(1.040, 0.850, 0.),
+    ],
+    back: (7.95, 8.92),
+    windshield: (4.04, 5.18),
+    wind_a: 3.0,
+    window: (4.05, 7.15),
+    pillar: (5.78, 6.00),
+    back_a: 2.88,
+    // Solid tailgate: the full-width coupe light bar now spans a truck bed.
+    rear_glass: None,
+    bed: Some((9.05, 12.70)),
+    lip: false,
+    rear: Vec3::new(1.071, 1.104, 0.222),
+};
+
+const ROADSTER: Spec = Spec {
+    side: [
+        vec3(-2.30, 0.770, 0.530),
+        vec3(-2.18, 0.890, 0.640),
+        vec3(-1.85, 0.965, 0.730),
+        vec3(-1.39, 0.995, 0.820),
+        vec3(-0.90, 0.975, 0.815),
+        vec3(-0.23, 0.955, 0.825),
+        vec3(0.15, 0.950, 0.835),
+        vec3(0.56, 0.975, 0.850),
+        vec3(0.88, 1.000, 0.870),
+        vec3(1.21, 1.030, 0.900),
+        vec3(1.53, 1.045, 0.910),
+        vec3(1.78, 1.040, 0.910),
+        vec3(2.028, 1.010, 0.900),
+        vec3(2.198, 0.970, 0.900),
+    ],
+    top: [
+        vec3(0.560, 0.590, 0.),
+        vec3(0.650, 0.660, 0.),
+        vec3(0.715, 0.700, 0.),
+        vec3(0.775, 0.735, 0.),
+        vec3(0.845, 0.790, 0.),
+        vec3(1.100, 0.700, 0.),
+        vec3(0.990, 0.800, 0.),
+        vec3(0.950, 0.830, 0.),
+        vec3(0.935, 0.830, 0.),
+        vec3(0.930, 0.830, 0.),
+        vec3(0.935, 0.830, 0.),
+        vec3(0.945, 0.820, 0.),
+        vec3(0.955, 0.810, 0.),
+        vec3(0.965, 0.800, 0.),
+    ],
+    back: (0., 0.),
+    windshield: (4.05, 5.12),
+    wind_a: 2.92,
+    window: (4.05, 4.72),
+    pillar: (0., 0.),
+    back_a: 0.,
+    rear_glass: None,
+    bed: None,
+    lip: false,
+    rear: Vec3::new(1.004, 1.012, 0.),
+};
+
+fn spec(kind: Vehicle) -> Option<&'static Spec> {
     match kind.base() {
-        Vehicle::Sedan => {
-            l.sx = 0.99;
-            l.sy = 1.035;
-            l.sz = 1.035;
-            l.lift = 0.065;
-            l.from = 0.30;
-            l.full = 0.62;
-            l.to = 1.62;
-            l.tail = 2.34;
-        }
-        Vehicle::Hatchback => {
-            l.sx = 0.95;
-            l.sy = 1.02;
-            l.sz = 0.885;
-            l.lift = 0.165;
-            l.from = 0.18;
-            l.full = 0.42;
-            l.to = 1.53;
-            l.tail = 1.98;
-        }
-        Vehicle::Wagon => {
-            l.sx = 1.02;
-            l.sy = 1.065;
-            l.sz = 1.00;
-            l.lift = 0.135;
-            l.from = 0.22;
-            l.full = 0.48;
-            l.to = 1.76;
-            l.tail = 2.26;
-        }
-        Vehicle::Suv => {
-            l.sx = 1.055;
-            l.sy = 1.255;
-            l.sz = 1.00;
-            l.lift = 0.085;
-            l.from = 0.22;
-            l.full = 0.45;
-            l.to = 1.62;
-            l.tail = 2.28;
-        }
-        Vehicle::Minivan => {
-            l.sx = 1.075;
-            l.sy = 1.205;
-            l.sz = 1.085;
-            l.lift = 0.145;
-            l.from = 0.13;
-            l.full = 0.44;
-            l.to = 1.76;
-            l.tail = 2.46;
-            l.nose_lift = 0.10;
-        }
-        Vehicle::Pickup => {
-            l.sx = 1.06;
-            l.sy = 1.225;
-            l.sz = 1.10;
-            l.lift = 0.10;
-            l.from = 0.0;
-            l.full = 0.24;
-            l.to = 0.55;
-            l.tail = 0.78;
-            l.bed = Some(0.84);
-        }
-        Vehicle::Roadster => {
-            l.sx = 0.955;
-            l.sy = 0.90;
-            l.sz = 0.93;
-            l.roadster = true;
-        }
-        _ => {}
-    }
-    l
-}
-
-fn smooth(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0., 1.);
-    t * t * (3. - 2. * t)
-}
-
-fn roof_lift(l: &Look, z: f32) -> f32 {
-    let mut lift = l.lift * smooth(l.from, l.full, z) * (1. - smooth(l.to, l.tail, z));
-    if l.nose_lift != 0. {
-        lift += l.nose_lift * smooth(-1.02, -0.20, z) * (1. - smooth(0.35, 0.95, z));
-    }
-    lift
-}
-
-/// Map one coupe-local point into the selected class's body.
-fn map_point(l: &Look, p: Vec3) -> Vec3 {
-    let mut x = p.x * l.sx;
-    let mut y = p.y * l.sy;
-    let z = p.z * l.sz;
-    if l.roadster {
-        // Rake the windscreen lower, then fold the roof and rear glass down
-        // into a speedster deck behind the cabin rather than leaving a
-        // vertical glass wall.
-        let upper = smooth(0.80, 1.00, p.y);
-        y -= 0.19 * smooth(-0.92, -0.23, p.z) * upper;
-        let t = smooth(-0.25, 0.34, p.z);
-        if t > 0. && p.y > 0.80 {
-            let lowered = 0.845 + (y - 0.845) * 0.055;
-            y += (lowered - y) * t;
-        }
-        return vec3(x, y, z);
-    }
-    let roof = smooth(0.80, 1.00, p.y);
-    y += roof_lift(l, z) * roof;
-    if let Some(start) = l.bed {
-        // Keep the front cab, then flatten everything behind it into an open
-        // load bed with a low tailgate.
-        let t = smooth(start, start + 0.13, z);
-        let floor = 0.93;
-        if t > 0. && y > floor {
-            let packed = floor + (y - floor) * 0.20;
-            y = y + (packed - y) * t;
-        }
-        // The coupe's rear diffuser and exhausts stay below the bed line.
-    }
-    x *= 1. + 0.015 * smooth(1.4, 2.3, z);
-    vec3(x, y, z)
-}
-
-fn remap(m: &mut Mesh, start: usize, pose: Mat4, kind: Vehicle) {
-    let l = look(kind);
-    let local = pose.inverse();
-    let map = |p: Vec3| map_point(&l, p);
-    for v in &mut m.vs[start..] {
-        let world = Vec3::from_array(v.pos);
-        let p = local.transform_point3(world);
-        let n = local.transform_vector3(Vec3::from_array(v.normal));
-        let q = map(p);
-        // Numerical Jacobian for the piecewise smooth proportional transform.
-        let e = 1e-3;
-        let j = Mat3::from_cols(
-            (map(p + Vec3::X * e) - q) / e,
-            (map(p + Vec3::Y * e) - q) / e,
-            (map(p + Vec3::Z * e) - q) / e,
-        );
-        let det = j.determinant();
-        let n = if det.abs() > 1e-8 {
-            j.inverse().transpose() * n
-        } else {
-            n
-        }
-        .normalize_or(n);
-        v.pos = pose.transform_point3(q).to_array();
-        v.normal = pose.transform_vector3(n).to_array();
-
-        // Re-material the parts that changed role after reshaping.
-        if l.bed.is_some()
-            && p.z * l.sz > 0.84
-            && p.y > 0.80
-            && v.kind != LIGHT
-            && v.kind != LEATHER
-            && v.kind != DARK
-        {
-            v.kind = DARK;
-            v.color = col(0x20262d).to_array();
-        }
-        if l.roadster
-            && p.z > -0.08
-            && p.z < 1.16
-            && p.y > 0.98
-            && matches!(v.kind as i32, 0 | 5 | 6 | 7)
-        {
-            v.kind = DARK;
-            v.color = col(0x1b2027).to_array();
-        }
+        Vehicle::Coupe => Some(&coupe::COUPE),
+        Vehicle::Sedan => Some(&SEDAN),
+        Vehicle::Hatchback => Some(&HATCHBACK),
+        Vehicle::Wagon => Some(&WAGON),
+        Vehicle::Suv => Some(&SUV),
+        Vehicle::Minivan => Some(&MINIVAN),
+        Vehicle::Pickup => Some(&PICKUP),
+        Vehicle::Roadster => Some(&ROADSTER),
+        Vehicle::Custom(_) => None,
     }
 }
 
 fn add_details(m: &mut Mesh, pose: Mat4, kind: Vehicle, paint: u32) {
-    let l = look(kind);
+    let Some(s) = spec(kind) else { return };
     m.model = pose;
-    match kind.base() {
+    let base = kind.base();
+    if base == Vehicle::Coupe {
+        return;
+    }
+    match base {
         Vehicle::Wagon | Vehicle::Suv | Vehicle::Minivan => {
             // Flush roof rails and two crossbars, in dark satin aluminium.
+            let roof = match base {
+                Vehicle::Wagon => 1.432,
+                Vehicle::Suv => 1.732,
+                _ => 1.692,
+            };
+            let x = s.side[7].y * 0.58;
+            let (z0, z1) = (s.side[5].x + 0.10, s.side[11].x + 0.30);
             m.kind = METAL;
-            let y = |z: f32| 1.353 * l.sy + roof_lift(&l, z) - 0.018;
-            let (z0, z1) = (-0.33 * l.sz, 1.58 * l.sz);
             for side in [-1., 1.] {
-                let x = side * 0.56 * l.sx;
                 m.beam(
-                    vec3(x, y(z0), z0),
-                    vec3(x * 0.96, y(z1), z1),
+                    vec3(side * x, roof - 0.012, z0),
+                    vec3(side * x * 0.97, roof - 0.012, z1),
                     0.034,
                     0.025,
                     0x59636c,
                 );
             }
-            for z in [0.16 * l.sz, 1.18 * l.sz] {
-                let x = 0.56 * l.sx;
+            for z in [s.side[6].x, s.side[9].x] {
                 m.beam(
-                    vec3(-x, y(z) + 0.012, z),
-                    vec3(x, y(z) + 0.012, z),
+                    vec3(-x, roof + 0.012, z),
+                    vec3(x, roof + 0.012, z),
                     0.026,
                     0.018,
                     0x424b53,
                 );
             }
-            if kind.base() == Vehicle::Suv {
-                // Rugged lower sill cladding on the high-riding class.
-                m.kind = DARK;
-                for side in [-1., 1.] {
-                    m.beam(
-                        vec3(side * 0.985 * l.sx, 0.215, -1.05),
-                        vec3(side * 1.015 * l.sx, 0.215, 1.95),
-                        0.055,
-                        0.075,
-                        0x1d2329,
-                    );
-                }
+        }
+        _ => {}
+    }
+    match base {
+        Vehicle::Suv | Vehicle::Pickup => {
+            // Rugged lower cladding and fender lips shared by the high-riding
+            // and load-carrying members of the family.
+            m.kind = DARK;
+            for side in [-1., 1.] {
+                let x = side * (s.side[5].y - 0.01);
+                m.beam(
+                    vec3(x, 0.225, -0.98),
+                    vec3(x * 0.985, 0.225, 0.98),
+                    0.055,
+                    0.085,
+                    0x1d2329,
+                );
+                m.beam(
+                    vec3(x * 0.965, 0.235, -2.02),
+                    vec3(x, 0.235, -1.83),
+                    0.050,
+                    0.075,
+                    0x1d2329,
+                );
+                m.beam(
+                    vec3(x, 0.235, 1.83),
+                    vec3(x * 1.01, 0.235, s.side[13].x - 0.04),
+                    0.050,
+                    0.075,
+                    0x1d2329,
+                );
             }
         }
-        Vehicle::Pickup => {
-            // Dark spray-in bed liner, painted side rails and a tailgate cap.
-            m.kind = DARK;
-            m.quad(
-                vec3(-0.76, 1.008, 0.95),
-                vec3(0.76, 1.008, 0.95),
-                vec3(0.77, 1.008, 2.46),
-                vec3(-0.77, 1.008, 2.46),
-                0x20262d,
-            );
-            for side in [-1., 1.] {
-                m.kind = PAINT;
-                m.beam(
-                    vec3(side * 0.86, 1.075, 0.90),
-                    vec3(side * 0.87, 1.075, 2.48),
-                    0.060,
-                    0.050,
-                    paint,
-                );
-                m.kind = DARK;
-                m.beam(
-                    vec3(side * 0.80, 1.040, 0.98),
-                    vec3(side * 0.80, 1.040, 2.42),
-                    0.022,
-                    0.024,
-                    0x181d22,
-                );
-            }
+        _ => {}
+    }
+    if base == Vehicle::Pickup {
+        // Painted bed rails, a satin tailgate cap and a recessed handle.
+        let (z0, z1, top) = (s.side[8].x + 0.34, s.side[13].x, s.top[13].x + 0.014);
+        for side in [-1., 1.] {
             m.kind = PAINT;
+            let x = side * (s.side[13].y - 0.115);
             m.beam(
-                vec3(-0.87, 1.075, 2.49),
-                vec3(0.87, 1.075, 2.49),
-                0.055,
-                0.050,
+                vec3(x, top, z0),
+                vec3(x * 1.005, top, z1),
+                0.070,
+                0.042,
                 paint,
             );
             m.kind = DARK;
             m.beam(
-                vec3(-0.80, 1.040, 2.455),
-                vec3(0.80, 1.040, 2.455),
-                0.022,
-                0.024,
+                vec3(x - side * 0.052, top - 0.030, z0 + 0.02),
+                vec3(x - side * 0.052, top - 0.030, z1 - 0.02),
+                0.016,
+                0.020,
                 0x181d22,
             );
         }
-        Vehicle::Roadster => {
-            // Low double-bubble deck, two headrest fairings and roll hoops.
+        m.kind = PAINT;
+        m.beam(
+            vec3(-(s.side[13].y - 0.115), top, z1 + 0.012),
+            vec3(s.side[13].y - 0.115, top, z1 + 0.012),
+            0.075,
+            0.040,
+            paint,
+        );
+        m.kind = DARK;
+        let y = 0.14 + (0.875 - 0.14) * s.rear.y;
+        m.beam(
+            vec3(-0.30, y, s.rear.z + 2.272),
+            vec3(0.30, y, s.rear.z + 2.272),
+            0.050,
+            0.022,
+            0x15181c,
+        );
+    }
+    if base == Vehicle::Hatchback {
+        // Roof-edge spoiler that carries the coupe's rear lip over the hatch.
+        let (y, z) = (s.top[12].x + 0.045, s.side[13].x + 0.035);
+        m.kind = PAINT;
+        m.beam(vec3(-0.79, y, z), vec3(0.79, y, z), 0.080, 0.030, paint);
+        m.kind = DARK;
+        m.beam(
+            vec3(-0.74, y - 0.026, z + 0.004),
+            vec3(0.74, y - 0.026, z + 0.004),
+            0.060,
+            0.014,
+            0x14171b,
+        );
+    }
+    if base == Vehicle::Roadster {
+        // Low double-bubble deck with two headrest fairings and roll hoops.
+        for side in [-1., 1.] {
+            let x = side * 0.35;
             m.kind = LIGHT;
-            for side in [-1., 1.] {
-                let x = side * 0.35;
-                m.beam(
-                    vec3(x, 0.83, 0.56),
-                    vec3(x, 0.985, 0.52),
-                    0.036,
-                    0.036,
-                    0x8d989f,
-                );
-                m.beam(
-                    vec3(x - 0.11, 0.83, 0.57),
-                    vec3(x - 0.065, 0.955, 0.53),
-                    0.026,
-                    0.026,
-                    0x8d989f,
-                );
-                m.beam(
-                    vec3(x + 0.11, 0.83, 0.57),
-                    vec3(x + 0.065, 0.955, 0.53),
-                    0.026,
-                    0.026,
-                    0x8d989f,
-                );
-                m.kind = LEATHER;
-                m.taper(vec3(x, 0.835, 0.34), vec3(0.34, 0.17, 0.30), 0.72, 0x272d35);
-                m.kind = PAINT;
-                m.beam(
-                    vec3(x, 0.862, 0.29),
-                    vec3(x, 0.955, 0.34),
-                    0.12,
-                    0.13,
-                    paint,
-                );
-                m.kind = LIGHT;
-            }
-            m.kind = DARK;
             m.beam(
-                vec3(-0.43, 0.815, -0.10),
-                vec3(0.43, 0.815, -0.10),
-                0.035,
-                0.03,
-                0x171b20,
+                vec3(x, 0.925, 0.72),
+                vec3(x, 1.070, 0.68),
+                0.036,
+                0.036,
+                0x8d989f,
+            );
+            m.beam(
+                vec3(x - 0.105, 0.925, 0.73),
+                vec3(x - 0.060, 1.040, 0.69),
+                0.026,
+                0.026,
+                0x8d989f,
+            );
+            m.beam(
+                vec3(x + 0.105, 0.925, 0.73),
+                vec3(x + 0.060, 1.040, 0.69),
+                0.026,
+                0.026,
+                0x8d989f,
+            );
+            m.kind = PAINT;
+            m.beam(
+                vec3(x, 0.905, 0.94),
+                vec3(x, 1.005, 0.70),
+                0.19,
+                0.15,
+                paint,
+            );
+            m.kind = LEATHER;
+            m.beam(
+                vec3(x, 0.902, 0.94),
+                vec3(x, 1.012, 0.705),
+                0.13,
+                0.10,
+                0x272d35,
             );
         }
-        _ => {}
+        m.kind = DARK;
+        m.beam(
+            vec3(-0.42, 0.905, 0.44),
+            vec3(0.42, 0.905, 0.44),
+            0.035,
+            0.03,
+            0x171b20,
+        );
     }
     m.model = Mat4::IDENTITY;
     m.kind = 0.;
 }
 
 pub fn hood(m: &mut Mesh, kind: Vehicle, paint: u32) {
-    if kind.base() == Vehicle::Coupe {
-        crate::coupe::hood(m, paint);
-        return;
-    }
-    let pose = m.model;
-    let start = m.vs.len();
+    let _ = kind;
     crate::coupe::hood(m, paint);
-    remap(m, start, pose, kind.base());
-    m.kind = PAINT;
 }
 
 pub fn draw(m: &mut Mesh, pose: Mat4, car: SimCar, kind: Vehicle, paint: u32, braking: bool) {
@@ -368,15 +534,8 @@ pub fn draw(m: &mut Mesh, pose: Mat4, car: SimCar, kind: Vehicle, paint: u32, br
         }
         return;
     }
-    let kind = kind.base();
-    if kind == Vehicle::Coupe {
-        crate::coupe::draw(m, pose, car, paint, braking);
-        return;
-    }
-    m.model = pose;
-    let start = m.vs.len();
-    crate::coupe::draw(m, pose, car, paint, braking);
-    remap(m, start, pose, kind);
+    let Some(s) = spec(kind) else { return };
+    coupe::draw_spec(m, pose, car, paint, braking, s);
     add_details(m, pose, kind, paint);
     m.model = Mat4::IDENTITY;
     m.kind = 0.;
@@ -434,6 +593,34 @@ mod tests {
                     "class {i} roof unchanged"
                 );
             }
+        }
+    }
+    #[test]
+    fn every_body_family_shares_the_full_width_light_bar() {
+        // Each class must carry real red LED geometry across most of its width,
+        // not just the coupe's scaled shell.
+        for kind in Vehicle::ALL {
+            let mut mesh = Mesh::default();
+            draw(
+                &mut mesh,
+                Mat4::IDENTITY,
+                SimCar::default(),
+                kind,
+                0x2277aa,
+                false,
+            );
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for v in &mesh.vs {
+                if v.kind == LIGHT && v.color[0] > 0.6 && v.color[1] < 0.35 && v.pos[2] > 1.5 {
+                    lo = lo.min(v.pos[0]);
+                    hi = hi.max(v.pos[0]);
+                }
+            }
+            assert!(
+                hi - lo > 1.5,
+                "{:?} lacks the family tail-light bar",
+                kind.label()
+            );
         }
     }
 }
