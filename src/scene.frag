@@ -90,9 +90,8 @@ void main(){
         vec3 ray=normalize(axis+side*lens.x*.58+vec3(0.,lens.y*.38,0.));
         vec3 origin=car+vec3(0.,1.05,0.)-heading*(pane==1.?2.55:.05)+side*lateral*1.13;
         float range;
-        vec3 feed=tracing>.5
-            ?traceRayB(origin,ray,1.35,false,32.,false,range)
-            :environment(ray,2.3)*vec3(.62,.70,.78);
+        vec3 feed=vec3(0.);
+        if(tracing>.5)feed=traceRayB(origin,ray,1.35,false,32.,false,range);
         float bars=smoothstep(.895,.905,q.y)*(1.-smoothstep(.095,.105,q.y));
         float vignette=1.-.42*pow(abs(lens.y),2.4)-.18*abs(lens.x);
         vec3 cyan=vec3(.20,.77,.88);
@@ -100,7 +99,30 @@ void main(){
         ui+=feed*cam*(1.-bars)*.78*vignette;
         // thin dividers between the camera panes
         float sep=1.-smoothstep(0.,.006,min(abs(q.x-camW/3.),abs(q.x-2.*camW/3.)));
-        ui+=vec3(.010,.024,.036)*sep*cam*(1.-bars);
+        ui+=vec3(.010,.024,.036)*sep*cam*(1.-bars)*step(.5,tracing);
+        if(tracing<.5&&cam>.5){
+            // Raster-only telemetry mode, not a fake panorama camera. Numeric
+            // speed/labels are drawn as geometry; shader channels carry live
+            // normalized speed, RPM and engine load.
+            vec2 t=vec2(q.x/camW,q.y);
+            ui=vec3(.008,.019,.030);
+            vec2 dial=(t-vec2(.50,.64))*vec2(1.,1.05);
+            float radius=length(dial);
+            float rim=1.-smoothstep(.004,.012,abs(radius-.255));
+            float angle=fract(atan(dial.x,dial.y)/6.2831853+.5);
+            float fill=step(angle,tint.r);
+            ui+=rim*mix(vec3(.025,.07,.09),vec3(.10,.65,.75),fill);
+            for(int i=0;i<2;i++){
+                float row=.20+float(i)*.105;
+                float value=i==0?tint.g:tint.b;
+                float track=step(.36,t.x)*(1.-step(.91,t.x))
+                    *step(row-.018,t.y)*(1.-step(row+.018,t.y));
+                float live=step(t.x,.36+.55*value);
+                ui+=track*mix(vec3(.025,.065,.085),i==0?vec3(.17,.65,.83):vec3(.22,.82,.57),live);
+            }
+            float edgeGlow=exp(-abs(t.x-.98)*35.)*.02;
+            ui+=vec3(.0,edgeGlow,edgeGlow*1.4);
+        }
         // status strip and screen scanline tint
         ui=mix(ui,vec3(.017,.031,.045),bars*.92);
         float edge=1.-smoothstep(0.,.004,abs(q.x-camW));

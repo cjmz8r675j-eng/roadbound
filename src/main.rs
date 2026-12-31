@@ -1287,6 +1287,7 @@ fn main() -> Result<(), String> {
             &mut fx,
             &game.route_line,
             game.guidance.as_ref(),
+            game.rt,
         );
         let geometry_end = Instant::now();
         if mirror {
@@ -1366,6 +1367,7 @@ fn main() -> Result<(), String> {
                     &mut fx,
                     &game.route_line,
                     game.guidance.as_ref(),
+                    game.rt,
                 );
                 cockpit.vr_cabin(&mut mesh);
                 &cockpit

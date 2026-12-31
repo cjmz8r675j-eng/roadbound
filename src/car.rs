@@ -118,6 +118,7 @@ impl Frame {
         fx: &mut Mesh,
         route: &[Vec2],
         guidance: Option<&crate::maps::Guidance>,
+        tracing: bool,
     ) {
         m.vs.clear();
         fx.vs.clear();
@@ -210,6 +211,7 @@ impl Frame {
                 self.vehicle,
                 route,
                 guidance,
+                tracing,
             ),
         }
     }
@@ -705,6 +707,38 @@ fn dashboard(m: &mut Mesh) {
 
 #[allow(clippy::too_many_arguments)]
 /// Physical controls and layered trim, separate from the emissive displays.
+fn tiny_label(m: &mut Mesh, origin: Vec3, text: &str, size: f32, color: u32) {
+    for (i, c) in text.chars().enumerate() {
+        let rows: [u8; 5] = match c {
+            'A' => [2, 5, 7, 5, 5],
+            'C' => [7, 4, 4, 4, 7],
+            'D' => [6, 5, 5, 5, 6],
+            'E' => [7, 4, 6, 4, 7],
+            'H' => [5, 5, 7, 5, 5],
+            'I' => [7, 2, 2, 2, 7],
+            'K' => [5, 5, 6, 5, 5],
+            'L' => [4, 4, 4, 4, 7],
+            'M' => [5, 7, 7, 5, 5],
+            'O' => [7, 5, 5, 5, 7],
+            'P' => [6, 5, 6, 4, 4],
+            'R' => [6, 5, 6, 5, 5],
+            'T' => [7, 2, 2, 2, 2],
+            'V' => [5, 5, 5, 5, 2],
+            'W' => [5, 5, 7, 7, 5],
+            _ => [0; 5],
+        };
+        for (row, bits) in rows.into_iter().enumerate() {
+            for col in 0..3 {
+                if bits & (1 << (2 - col)) == 0 {
+                    continue;
+                }
+                let x = origin.x + (i * 4 + col) as f32 * size;
+                let y = origin.y - row as f32 * size;
+                flat_rect(m, x, y, x + size * 0.8, y + size * 0.8, origin.z, color);
+            }
+        }
+    }
+}
 fn cabin_details(m: &mut Mesh, pose: Mat4, vehicle: Vehicle) {
     m.model = pose;
     let trim = match vehicle.base() {
@@ -831,6 +865,7 @@ fn interior(
     vehicle: Vehicle,
     route: &[Vec2],
     guidance: Option<&crate::maps::Guidance>,
+    tracing: bool,
 ) {
     m.model = pose;
     m.kind = PAINT;
@@ -1037,20 +1072,47 @@ fn interior(
         0x070a0e,
     );
     m.kind = SCREEN;
-    let sf = ((c.speed.abs() / 55.).clamp(0., 1.) * 255.) as u32;
+    let sf = ((c.speed.abs() / TOP_SPEED).clamp(0., 1.) * 255.) as u32;
+    let rpm = ((c.rpm() / 7600.).clamp(0., 1.) * 255.) as u32;
+    let load = (c.engine_load().clamp(0., 1.) * 255.) as u32;
     const ZFACE: f32 = 0.0065;
     m.quad(
         vec3(-sw * 0.5, -sh * 0.5, ZFACE),
         vec3(sw * 0.5, -sh * 0.5, ZFACE),
         vec3(sw * 0.5, sh * 0.5, ZFACE),
         vec3(-sw * 0.5, sh * 0.5, ZFACE),
-        (sf << 16) | (0xff << 8) | 0xd9,
+        (sf << 16) | (rpm << 8) | load,
     );
     m.map_quad(0., 1., 0., 1.);
 
     // Screen UI is real geometry so it stays crisp in the desktop cockpit
     // and in the headset. Everything below lives on the display plane.
     m.kind = LIGHT;
+    if !tracing {
+        tiny_label(
+            m,
+            vec3(-0.274, 0.147, 0.010),
+            "VEHICLE DATA",
+            0.004,
+            0x78dce8,
+        );
+        tiny_label(m, vec3(-0.104, 0.004, 0.010), "KMH", 0.003, 0xa0b6c4);
+        tiny_label(m, vec3(-0.274, -0.063, 0.010), "POWER", 0.003, 0x85cdb2);
+        tiny_label(m, vec3(-0.274, -0.103, 0.010), "RPM", 0.003, 0x8cc4e2);
+        for i in 0..digits {
+            let digit = (speed / [1, 10, 100, 1000][i]) % 10;
+            seg7(
+                m,
+                DIGITS[digit],
+                vec3(-0.115 - i as f32 * 0.033, 0.053, 0.010),
+                0.009,
+                0.020,
+                0.003,
+                0xe4f3fa,
+                0x142a36,
+            );
+        }
+    }
     let (px0, px1) = (0.040f32, 0.290f32);
     let (py0, py1) = (-0.152f32, 0.152f32);
     flat_rect(m, px0, py0, px1, py1, 0.0070, 0x0a141d);
@@ -1485,6 +1547,46 @@ fn interior(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raster_cockpit_adds_telemetry_labels_and_four_digit_speed() {
+        let mut w = World::new("Display", true);
+        w.road("Road", &[vec2(0., 50.), vec2(0., -50.)], 10., true);
+        let mut car = Car::default();
+        car.speed = TOP_SPEED;
+        let mut traced = Mesh::default();
+        let mut raster = Mesh::default();
+        interior(
+            &mut traced,
+            &w,
+            Mat4::IDENTITY,
+            car,
+            COLORS[0],
+            true,
+            Vehicle::Coupe,
+            &[],
+            None,
+            true,
+        );
+        interior(
+            &mut raster,
+            &w,
+            Mat4::IDENTITY,
+            car,
+            COLORS[0],
+            true,
+            Vehicle::Coupe,
+            &[],
+            None,
+            false,
+        );
+        assert!(raster.vs.len() > traced.vs.len());
+        assert!(
+            raster
+                .vs
+                .iter()
+                .all(|v| v.pos.iter().all(|x| x.is_finite()))
+        );
+    }
     #[test]
     fn upgraded_cabin_and_all_camera_views_are_finite() {
         let w = crate::world::coast();
