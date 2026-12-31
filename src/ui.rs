@@ -730,11 +730,8 @@ impl Ui {
             if wet { "Wet" } else { "Dry" }
         );
         for (j, (k, text)) in [
-            (
-                "WASD",
-                "Drive     /     Space   Handbrake     /     B   Reverse",
-            ),
-            ("C   /   V", "Camera     /     Change paint"),
+            ("WASD", "Hold S to reverse / Space Handbrake / B Gear"),
+            ("C   /   V", "Camera / Paint / O Autopilot"),
             (
                 "G   /   Z",
                 "Wheel settings     /     Set current wheel center",

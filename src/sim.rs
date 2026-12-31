@@ -88,6 +88,23 @@ pub fn diff(a: f32, b: f32) -> f32 {
     (a - b + PI).rem_euclid(TAU) - PI
 }
 impl Car {
+    pub fn driving_input(&self, mut input: Input) -> Input {
+        if input.direction_keys
+            && input.gate.is_none()
+            && !input.hand
+            && !(input.gas > 0. && input.brake > 0.)
+            && self.rev
+        {
+            if input.brake > 0. && input.gas == 0. {
+                input.gas = input.brake;
+                input.brake = 0.;
+            } else if input.gas > 0. && self.speed.abs() >= 0.2 {
+                input.brake = input.gas;
+                input.gas = 0.;
+            }
+        }
+        input
+    }
     fn keyboard_direction(&mut self, input: &mut Input) {
         if !input.direction_keys
             || input.gate.is_some()
@@ -108,21 +125,15 @@ impl Car {
                     self.rev = true;
                 }
             }
-            if self.rev {
-                input.gas = input.brake;
-                input.brake = 0.;
-            }
         } else if input.gas > 0. && self.rev {
             if self.speed.abs() < 0.2 {
                 self.rev = false;
                 self.reverse_hold = 0.;
-            } else {
-                input.brake = input.gas;
-                input.gas = 0.;
             }
         } else {
             self.reverse_hold = 0.;
         }
+        *input = self.driving_input(*input);
     }
     fn support(&self, direction: Vec2) -> f32 {
         let f = fwd(self.yaw);
@@ -1286,6 +1297,12 @@ mod tests {
             sim.step(&w, back, false);
         }
         assert!(sim.car.rev && sim.car.speed < -2.);
+        let shown = sim.car.driving_input(back);
+        assert_eq!(shown.gas, 1.);
+        assert_eq!(
+            shown.brake, 0.,
+            "reversing throttle must not light brake lamps"
+        );
         for _ in 0..240 {
             sim.step(
                 &w,

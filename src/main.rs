@@ -1216,6 +1216,9 @@ fn main() -> Result<(), String> {
                 game.toast("Feedback interrupted   /   Center the wheel and lift gas to reconnect");
             }
         }
+        // Show the actual pedal action in keyboard reverse, not the physical
+        // key's original brake binding (which would light the brake lamps).
+        input = game.sim.car.driving_input(input);
         let simulation_end = Instant::now();
         if let Some(dev) = &mut motor {
             let preview = game
@@ -1287,7 +1290,7 @@ fn main() -> Result<(), String> {
             &mut fx,
             &game.route_line,
             game.guidance.as_ref(),
-            game.rt,
+            game.rt && !mirror,
         );
         let geometry_end = Instant::now();
         if mirror {
@@ -1367,7 +1370,7 @@ fn main() -> Result<(), String> {
                     &mut fx,
                     &game.route_line,
                     game.guidance.as_ref(),
-                    game.rt,
+                    false, // Quest stereo rendering is always raster-only.
                 );
                 cockpit.vr_cabin(&mut mesh);
                 &cockpit
