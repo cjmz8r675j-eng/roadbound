@@ -31,6 +31,12 @@ pub struct Car {
     pub spin: f32,
     pub lean: f32,
     pub pitch: f32,
+    pub heave: f32,
+    heave_velocity: f32,
+    roll_velocity: f32,
+    pitch_velocity: f32,
+    /// Per-wheel vertical travel: left/right front, left/right rear.
+    pub wheel_travel: Vec4,
     pub rate: f32,
     pub slip: f32,
     /// Burnout intensity 0..1 (gas and brake held together at low speed).
@@ -193,10 +199,55 @@ impl Car {
         } else {
             0.115
         };
-        Mat4::from_translation(xyz(self.pos, w.ground(self.pos) + y))
+        Mat4::from_translation(xyz(self.pos, w.ground(self.pos) + y + self.heave))
             * Mat4::from_rotation_y(-self.yaw)
             * Mat4::from_rotation_x(slope(d).atan() + self.pitch)
             * Mat4::from_rotation_z(slope(r).atan() + self.lean)
+    }
+    fn suspension(&mut self, w: &World, acceleration: f32, lateral: f32, off: bool) {
+        fn spring(x: &mut f32, v: &mut f32, target: f32, stiffness: f32, damping: f32) {
+            *v += ((target - *x) * stiffness - *v * damping) * DT;
+            *x += *v * DT;
+        }
+        spring(
+            &mut self.lean,
+            &mut self.roll_velocity,
+            (lateral * 0.0039).clamp(-0.075, 0.075),
+            90.,
+            14.,
+        );
+        spring(
+            &mut self.pitch,
+            &mut self.pitch_velocity,
+            (acceleration * 0.0024).clamp(-0.045, 0.04),
+            110.,
+            16.,
+        );
+        let roughness = if off {
+            (self.distance * 2.7).sin() * 0.012 + (self.distance * 5.1).sin() * 0.006
+        } else {
+            0.
+        };
+        spring(
+            &mut self.heave,
+            &mut self.heave_velocity,
+            roughness,
+            145.,
+            17.,
+        );
+        self.heave = self.heave.clamp(-0.09, 0.09);
+        let pose = self.pose(w);
+        let inverse = pose.inverse();
+        for (i, (side, z)) in [(-1., -1.39), (1., -1.39), (-1., 1.39), (1., 1.39)]
+            .into_iter()
+            .enumerate()
+        {
+            let local = vec3(side * 0.895, 0.348, z);
+            let at = pose.transform_point3(local);
+            let grounded = vec3(at.x, w.ground(flat(at)) + 0.115 + 0.348, at.z);
+            self.wheel_travel[i] =
+                (inverse.transform_point3(grounded).y - 0.348).clamp(-0.13, 0.13);
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -411,6 +462,8 @@ impl Sim {
             yaw: self.last.yaw + diff(self.car.yaw, self.last.yaw) * f,
             lean: self.last.lean + (self.car.lean - self.last.lean) * f,
             pitch: self.last.pitch + (self.car.pitch - self.last.pitch) * f,
+            heave: self.last.heave + (self.car.heave - self.last.heave) * f,
+            wheel_travel: self.last.wheel_travel.lerp(self.car.wheel_travel, f),
             ..self.car
         }
     }
@@ -736,9 +789,8 @@ impl Sim {
             -0.00075 * excess / (1. + excess.abs() / 85.)
         };
         c.slip += (slip.clamp(-0.38, 0.38) - c.slip) * (1. - (-DT * 6.).exp());
-        c.lean += ((c.rate * c.speed * 0.0039).clamp(-0.061, 0.061) - c.lean) * DT * 7.;
         let accel = (c.speed - old) / DT;
-        c.pitch += ((0.0024 * accel).clamp(-0.033, 0.029) - c.pitch) * (1. - (-DT * 9.).exp());
+        c.suspension(w, accel, c.rate * c.speed, self.off);
         c.yaw = diff(c.yaw + c.rate * DT * v.min(1.), 0.);
         let beta = (1.28 * c.rate / c.speed.abs().max(2.)) * c.speed.signum();
         c.pos += fwd(c.yaw + beta + c.slip) * c.speed * DT;
@@ -923,6 +975,21 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suspension_is_damped_and_keeps_independent_wheel_travel_bounded() {
+        let w = straight();
+        let mut car = Car::spawn(&w, Vec2::ZERO);
+        for _ in 0..120 {
+            car.suspension(&w, -8., 8., false);
+        }
+        assert!(car.pitch < 0. && car.lean > 0.);
+        assert!((car.wheel_travel.x - car.wheel_travel.y).abs() > 0.02);
+        for _ in 0..1200 {
+            car.suspension(&w, 0., 0., false);
+        }
+        assert!(car.pitch.abs() < 0.001 && car.lean.abs() < 0.001);
+        assert!(car.wheel_travel.abs().max_element() <= 0.13);
+    }
     #[test]
     fn traffic_connects_roads_without_entering_a_oneway_backwards() {
         let mut w = World::new("Junction", true);

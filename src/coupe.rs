@@ -411,8 +411,9 @@ pub fn traffic_shell(m: &mut Mesh, pose: Mat4, c: Car, s: &Spec) {
             |u, v| hull_material(s, u * 11., v * 13., c.paint),
         );
         for z in [-1.39, 1.39] {
+            let wheel = (if z > 0. { 2 } else { 0 }) + if side > 0. { 1 } else { 0 };
             m.model = pose
-                * Mat4::from_translation(vec3(side * 0.895, 0.348, z))
+                * Mat4::from_translation(vec3(side * 0.895, 0.348 + c.wheel_travel[wheel], z))
                 * Mat4::from_rotation_y(if z < 0. { -c.turn * 0.57 } else { 0. });
             m.kind = DARK;
             m.disc(Vec3::ZERO, 0.345, 0.28, 0x161a20);
@@ -652,7 +653,8 @@ pub fn draw_spec(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool, s: &
             0x313438,
         );
         for z in [-1.39, 1.39] {
-            let p = vec3(side * 0.895, 0.348, z);
+            let wheel = (if z > 0. { 2 } else { 0 }) + if side > 0. { 1 } else { 0 };
+            let p = vec3(side * 0.895, 0.348 + c.wheel_travel[wheel], z);
             m.model = pose
                 * Mat4::from_translation(p)
                 * Mat4::from_rotation_y(if z < 0. { -c.turn * 0.57 } else { 0. });
