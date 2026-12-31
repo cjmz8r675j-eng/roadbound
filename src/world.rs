@@ -462,6 +462,38 @@ fn chalet(m: &mut Mesh, pos: Vec3, yaw: f32, rng: &mut Rng) {
     m.block(vec3(3., 8.9, 1.4), vec3(1., 3.2, 1.1), 0x9b8063);
     m.model = Mat4::IDENTITY;
 }
+/// Deterministic physical barrier for crash-regression captures.
+pub fn crash_test() -> World {
+    let mut w = World::new("Crash test", true);
+    w.road("Test lane", &[vec2(0., 100.), vec2(0., -100.)], 10., true);
+    w.large.kind = GROUND;
+    w.large.quad(
+        vec3(-150., -0.03, -150.),
+        vec3(150., -0.03, -150.),
+        vec3(150., -0.03, 150.),
+        vec3(-150., -0.03, 150.),
+        0x6e7b68,
+    );
+    w.building_walls(&[
+        vec2(-7., -14.),
+        vec2(7., -14.),
+        vec2(7., -15.),
+        vec2(-7., -15.),
+    ]);
+    let m = w.mesh(vec2(0., -14.));
+    m.kind = WALL;
+    m.block(vec3(0., 0.8, -14.5), vec3(14., 1.6, 1.), 0x9d9e98);
+    m.kind = DARK;
+    for i in -9..10 {
+        m.block(
+            vec3(i as f32 * 0.7, 1.18, -13.985),
+            vec3(0.27, 0.30, 0.025),
+            if i % 2 == 0 { 0xe9b83b } else { 0x1c2731 },
+        );
+    }
+    m.kind = 0.;
+    w
+}
 pub fn coast() -> World {
     let mut w = World::new("Azure Pass", false);
     let mut rng = Rng(987654);

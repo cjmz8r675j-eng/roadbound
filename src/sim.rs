@@ -1183,6 +1183,19 @@ impl Sim {
 mod tests {
     use super::*;
     #[test]
+    fn barrier_collision_drives_the_soft_body_solver() {
+        let w = crate::world::crash_test();
+        let mut sim = Sim::new(&w);
+        sim.car.speed = 27.;
+        for _ in 0..180 {
+            sim.step(&w, Input::default(), false);
+        }
+        assert!(sim.car.damage > 0.1 && sim.car.structure.initialized());
+        assert!(sim.car.speed.abs() < 2.);
+        let front = vec3(0., 0.55, -2.27);
+        assert!(sim.car.structure.displacement(front).length() > 0.1);
+    }
+    #[test]
     fn soft_structure_changes_collision_support_and_recovery_repairs_it() {
         let w = straight();
         let mut sim = Sim::new(&w);

@@ -71,7 +71,7 @@ impl SoftBody {
     }
     fn core(i: usize) -> bool {
         let (x, y, z) = coordinates(i);
-        x == 1 && y == 0 && (1..=3).contains(&z)
+        (x == 1 && (1..=3).contains(&z)) || (y == 1 && z == 2)
     }
     pub fn configure(&mut self, bounds: Vec3) {
         let bounds = bounds.max(vec3(0.5, 0.8, 1.));
@@ -113,7 +113,7 @@ impl SoftBody {
             let distance2 = (delta * vec3(1., 0.35, 0.75)).length_squared();
             let weight = (-distance2 / 0.75).exp();
             let rigidity = if Self::core(i) { 0.10 } else { 1. };
-            self.velocities[i] += direction * closing.min(65.) * 0.9 * weight * rigidity;
+            self.velocities[i] += direction * closing.min(65.) * 1.5 * weight * rigidity;
         }
     }
     pub fn step(&mut self, dt: f32) {
@@ -132,7 +132,9 @@ impl SoftBody {
                 let direction = delta / length;
                 let rest = self.rest_lengths[k].max(0.001);
                 let stretch = (length - rest) / rest;
-                let core = Self::core(a) || Self::core(b);
+                // Rails inside the passenger cell are stiff; a beam entering
+                // the cell from a bumper still belongs to the crumple zone.
+                let core = Self::core(a) && Self::core(b);
                 let yield_strain = if core { 0.24 } else { 0.09 };
                 if stretch.abs() > yield_strain {
                     // Plastic flow dissipates energy and records crushed beams.
@@ -141,7 +143,7 @@ impl SoftBody {
                     strain[a] = strain[a].max(stretch.abs());
                     strain[b] = strain[b].max(stretch.abs());
                 }
-                let stiffness = if core { 400. } else { 180. };
+                let stiffness = if core { 400. } else { 120. };
                 let relative = (self.velocities[b] - self.velocities[a]).dot(direction);
                 let load =
                     direction * ((length - self.rest_lengths[k]) * stiffness + relative * 3.8);
@@ -237,10 +239,25 @@ impl SoftBody {
         let c = Vec3::Z + gradient[2];
         let transformed = (b.cross(c) * normal.x + c.cross(a) * normal.y + a.cross(b) * normal.z)
             .normalize_or(normal);
-        (point + offset, transformed, offset.length())
+        let strain = gradient
+            .iter()
+            .map(|g| g.length_squared())
+            .sum::<f32>()
+            .sqrt();
+        (point + offset, transformed, strain)
     }
     pub fn displacement(&self, point: Vec3) -> Vec3 {
         self.deform(point, Vec3::Y).0 - point
+    }
+    pub fn difference(&self, previous: &Self) -> f32 {
+        if self.bounds != previous.bounds {
+            return f32::MAX;
+        }
+        self.offsets
+            .iter()
+            .zip(previous.offsets.iter())
+            .map(|(a, b)| a.distance(*b))
+            .fold(0f32, f32::max)
     }
     pub fn node(&self, i: usize) -> Vec3 {
         self.rest(i) + self.offsets[i]
@@ -260,6 +277,18 @@ impl SoftBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subyield_motion_rebounds_without_acquiring_a_permanent_dent() {
+        let mut body = SoftBody::default();
+        body.configure(vec3(1., 1.5, 2.3));
+        body.sleeping = false;
+        body.velocities[0] = Vec3::Z * 0.10;
+        for _ in 0..600 {
+            body.step(1. / 120.);
+        }
+        assert!(body.offsets.iter().all(|p| p.length() < 0.001));
+        assert!(body.plastic.iter().all(|p| p.length() < 0.00001));
+    }
     fn hit(speed: f32, point: Vec3) -> SoftBody {
         let mut body = SoftBody::default();
         body.impact(point, Vec3::Z, speed, vec3(1., 1.5, 2.3));

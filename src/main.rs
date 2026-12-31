@@ -755,6 +755,7 @@ fn main() -> Result<(), String> {
     sdl2::hint::set("SDL_JOYSTICK_HIDAPI_LG4FF", "0");
     let args = std::env::args().collect::<Vec<_>>();
     let smoke = args.iter().any(|s| s == "--smoke");
+    let crash_demo = smoke && args.iter().any(|s| s == "--crash-demo");
     let nav_demo = smoke && args.iter().any(|s| s == "--nav-demo");
     let city = args
         .iter()
@@ -793,7 +794,9 @@ fn main() -> Result<(), String> {
     };
     let mut ui = ui::Ui::new();
     let mut renderer = render::Renderer::new(g, &ui);
-    let mut w = if let Some(q) = city {
+    let mut w = if crash_demo {
+        world::crash_test()
+    } else if let Some(q) = city {
         maps::city(q, None)?
     } else {
         world::coast()
@@ -819,6 +822,10 @@ fn main() -> Result<(), String> {
             })
             .unwrap_or(Vehicle::Coupe);
         game.sim.grip_scale = 1.;
+        if crash_demo {
+            game.sim.car.speed = 27.;
+            game.traffic = false;
+        }
         game.color = 0;
         if nav_demo && let Some(center) = game.w.center {
             let end = maps::moved(center, vec2(300., -220.));
@@ -1072,8 +1079,12 @@ fn main() -> Result<(), String> {
         if smoke {
             // Frames 50..=88 hold gas and brake together for a burnout demo.
             input = Input {
-                gas: if total < 90 { 1. } else { 0. },
-                brake: if (50..=88).contains(&total) { 1. } else { 0. },
+                gas: if total < 90 && !crash_demo { 1. } else { 0. },
+                brake: if (50..=88).contains(&total) && !crash_demo {
+                    1.
+                } else {
+                    0.
+                },
                 ..Default::default()
             };
             game.mode = match total {
@@ -1082,6 +1093,9 @@ fn main() -> Result<(), String> {
                 120..=139 => 2,
                 _ => 0,
             };
+            if crash_demo {
+                game.mode = 7;
+            }
             if total == 140 {
                 game.night = 1.;
                 game.dusk = 2;
@@ -1223,6 +1237,9 @@ fn main() -> Result<(), String> {
         if renderer.player_vehicle() != game.sim.vehicle {
             renderer.set_player_vehicle(game.sim.vehicle);
         }
+        if game.rt {
+            renderer.sync_player_structure(&game.sim.car, game.sim.clock);
+        }
         let vr_request = vr.as_mut().and_then(vr::Bridge::frame);
         let mirror = game.menu == Menu::Drive && vr.as_ref().is_some_and(vr::Bridge::streaming);
         if mirror != mirror_window {
@@ -1363,7 +1380,13 @@ fn main() -> Result<(), String> {
                 &frame.view,
                 &format!(
                     "work/{}-{total}.png",
-                    if city.is_some() { "city" } else { "drive" }
+                    if crash_demo {
+                        "crash"
+                    } else if city.is_some() {
+                        "city"
+                    } else {
+                        "drive"
+                    }
                 ),
             );
             if total == 84 && game.rt && !game.w.city {

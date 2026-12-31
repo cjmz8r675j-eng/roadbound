@@ -254,6 +254,8 @@ impl Renderer {
                 bvh,
                 car_nodes,
                 player_vehicle: crate::garage::Vehicle::Coupe,
+                player_structure: Default::default(),
+                structure_refresh: 0.,
                 city: false,
                 stereo: None,
             }
@@ -310,9 +312,37 @@ impl Renderer {
             self.g.active_texture(gl::TEXTURE0);
         }
         self.player_vehicle = vehicle;
+        self.player_structure = Default::default();
+        self.structure_refresh = 0.;
     }
     pub fn player_vehicle(&self) -> crate::garage::Vehicle {
         self.player_vehicle
+    }
+    pub fn sync_player_structure(&mut self, car: &crate::sim::Car, clock: f32) {
+        let changed = car.structure.difference(&self.player_structure);
+        let repaired = !car.structure.initialized() && self.player_structure.initialized();
+        if changed < 0.012 || (!repaired && clock < self.structure_refresh) {
+            return;
+        }
+        let tree = crate::rays::damaged_vehicle(self.player_vehicle, car);
+        unsafe {
+            self.g.active_texture(gl::TEXTURE8);
+            self.g.bind_texture(gl::TEXTURE_2D, Some(self.car_nodes));
+            self.g.tex_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA32F as i32,
+                crate::rays::WIDTH as i32,
+                (tree.len() / crate::rays::WIDTH) as i32,
+                0,
+                gl::RGBA,
+                gl::FLOAT,
+                gl::PixelUnpackData::Slice(Some(bytes(&tree))),
+            );
+            self.g.active_texture(gl::TEXTURE0);
+        }
+        self.player_structure = car.structure;
+        self.structure_refresh = clock + 0.2;
     }
     fn geometry(&self, view: &View, count: i32, depth: bool) {
         let g = &self.g;
@@ -646,6 +676,8 @@ pub struct Renderer {
     bvh: gl::Texture,
     car_nodes: gl::Texture,
     player_vehicle: crate::garage::Vehicle,
+    player_structure: crate::softbody::SoftBody,
+    structure_refresh: f32,
     city: bool,
     stereo: Option<StereoTarget>,
 }

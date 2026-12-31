@@ -53,6 +53,12 @@ pub fn vehicle(kind: crate::garage::Vehicle) -> Vec<Texel> {
     crate::vehicle::draw_reflection(&mut m, kind);
     pack(&m.vs, true)
 }
+pub fn damaged_vehicle(kind: crate::garage::Vehicle, car: &crate::sim::Car) -> Vec<Texel> {
+    let mut m = Mesh::default();
+    crate::vehicle::draw_reflection(&mut m, kind);
+    crate::coupe::deform(&mut m.vs, glam::Mat4::IDENTITY, car);
+    pack(&m.vs, true)
+}
 fn pack(vertices: &[Vertex], model: bool) -> Vec<Texel> {
     let mut tris = vec![];
     for face in vertices.chunks_exact(3) {

@@ -752,20 +752,20 @@ pub fn deform(vertices: &mut [Vertex], pose: Mat4, car: &Car) {
                 p += car.structure.displacement(mount);
                 mark = 0.;
             } else {
-                let (deformed, normal, displacement) = car.structure.deform(p, n);
+                let (deformed, normal, strain) = car.structure.deform(p, n);
                 p = deformed;
                 v.normal = pose
                     .transform_vector3(normal)
                     .normalize_or(Vec3::Y)
                     .to_array();
-                mark = displacement;
+                mark = strain;
             }
             v.pos = pose.transform_point3(p).to_array();
-            let crease = (p.x * 11. + p.y * 17. + p.z * 13.).sin();
-            if mark > 0.12 && v.kind == PAINT && crease > 1.1 - mark * 1.8 {
-                v.color = col(if crease > 0.7 { 0x777a7c } else { 0x252b31 }).to_array();
+            let scrape = (p.z * 63. + p.y * 37. + p.x * 19.).sin().abs();
+            if mark > 0.24 && v.kind == PAINT && scrape < (mark * 0.08).min(0.10) {
+                v.color = col(if scrape < 0.025 { 0x777a7c } else { 0x252b31 }).to_array();
                 v.kind = 0.;
-            } else if mark > 0.23 && (v.kind == LIGHT || v.kind == GLASS) {
+            } else if mark > 0.36 && (v.kind == LIGHT || v.kind == GLASS) {
                 v.color = col(0x303c45).to_array();
                 v.kind = 0.;
             }
