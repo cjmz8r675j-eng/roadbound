@@ -162,12 +162,10 @@ impl Frame {
             fx.puff(p.pos, side, up, size, gray, alpha, p.seed);
         }
         fx.kind = 0.;
-        for (i, &t) in sim.traffic.iter().enumerate() {
+        for &t in &sim.traffic {
             let d = t.pos.distance(self.car.pos);
-            if d < 32. {
-                crate::coupe::draw(m, t.pose(w), t, COLORS[(i + 1) % 6], false);
-            } else if d < 295. {
-                body(m, t.pose(w), t, COLORS[(i + 1) % 6], false, d < 56.);
+            if d < 295. {
+                crate::vehicle::draw_traffic(m, t.pose(w), t);
             }
         }
         for p in &sim.peds {
@@ -294,7 +292,7 @@ pub fn camera(
             .enumerate()
             .filter(|(_, t)| t.pos.distance_squared(c.pos) < 84. * 84.)
             .take(8)
-            .map(|(i, t)| (t.pose(w).inverse(), col(COLORS[(i + 1) % 6])))
+            .map(|(_, t)| (t.pose(w).inverse(), col(t.paint)))
             .collect(),
         view: View {
             vp,
@@ -308,6 +306,7 @@ pub fn camera(
         },
     }
 }
+#[allow(dead_code)] // Retained legacy mesh; traffic now uses stable class shells.
 fn body(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool, detail: bool) {
     m.model = pose;
     m.kind = PAINT;

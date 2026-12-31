@@ -15,6 +15,11 @@ pub struct Input {
 }
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Car {
+    /// Stable traffic identity, independent of player selection and distance.
+    pub body_style: Vehicle,
+    pub paint: u32,
+    pub taxi: bool,
+    pub braking: bool,
     pub pos: Vec2,
     pub yaw: f32,
     pub speed: f32,
@@ -356,6 +361,8 @@ impl Sim {
                 let (_, e) = w.along(dist + 3.);
                 let v = (d + e).normalize_or(d) * dir;
                 self.traffic.push(Car {
+                    body_style: Vehicle::ALL[j % Vehicle::ALL.len()],
+                    paint: crate::car::COLORS[(j * 5 + 1) % crate::car::COLORS.len()],
                     pos: p + right(v) * 2.46,
                     yaw: angle(v),
                     speed: if dir < 0. { 13. } else { 16. },
@@ -365,7 +372,7 @@ impl Sim {
             }
         } else if traffic && w.city {
             // City NPC traffic drives its own lane along real OSM road paths.
-            for n in &mut self.npc {
+            for (id, n) in self.npc.iter_mut().enumerate() {
                 n.s += n.dir * n.speed * DT;
                 if n.s > n.len {
                     n.s -= n.len;
@@ -375,6 +382,17 @@ impl Sim {
                 if let Some((p, d, width)) = w.lane_at(n.road, n.s) {
                     let v = d * n.dir;
                     self.traffic.push(Car {
+                        body_style: if id % 7 == 0 {
+                            Vehicle::Sedan
+                        } else {
+                            Vehicle::ALL[id % Vehicle::ALL.len()]
+                        },
+                        paint: if id % 7 == 0 {
+                            0xffc52b
+                        } else {
+                            crate::car::COLORS[(id * 5 + 1) % crate::car::COLORS.len()]
+                        },
+                        taxi: id % 7 == 0,
                         pos: p + right(v) * width * 0.218,
                         yaw: angle(v),
                         speed: n.speed,

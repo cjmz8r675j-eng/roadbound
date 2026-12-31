@@ -527,6 +527,50 @@ pub fn hood(m: &mut Mesh, kind: Vehicle, paint: u32) {
     crate::coupe::hood(m, paint);
 }
 
+pub fn draw_traffic(m: &mut Mesh, pose: Mat4, car: SimCar) {
+    let Some(s) = spec(car.body_style) else {
+        return;
+    };
+    coupe::traffic_shell(m, pose, car, s);
+    add_details(m, pose, car.body_style, car.paint);
+    if car.taxi {
+        m.model = pose;
+        m.kind = DARK;
+        let roof = s.top.iter().map(|p| p.x).fold(0f32, f32::max);
+        m.block(
+            vec3(0., roof + 0.045, 0.10),
+            vec3(0.44, 0.07, 0.18),
+            0x141b23,
+        );
+        m.kind = LIGHT;
+        m.block(
+            vec3(0., roof + 0.10, 0.10),
+            vec3(0.36, 0.065, 0.14),
+            0xffd16a,
+        );
+        m.kind = DARK;
+        for side in [-1., 1.] {
+            for j in 0..14 {
+                for row in 0..2 {
+                    if (j + row) % 2 == 0 {
+                        m.block(
+                            vec3(
+                                side * (s.side[7].y + 0.009),
+                                0.65 + row as f32 * 0.052,
+                                -0.45 + j as f32 * 0.075,
+                            ),
+                            vec3(0.018, 0.05, 0.073),
+                            0x131922,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    m.model = Mat4::IDENTITY;
+    m.kind = 0.;
+}
+
 pub fn draw(m: &mut Mesh, pose: Mat4, car: SimCar, kind: Vehicle, paint: u32, braking: bool) {
     if let Vehicle::Custom(i) = kind {
         if let Some(import) = crate::custom_car::cars().get(i) {
@@ -535,7 +579,11 @@ pub fn draw(m: &mut Mesh, pose: Mat4, car: SimCar, kind: Vehicle, paint: u32, br
         return;
     }
     let Some(s) = spec(kind) else { return };
-    coupe::draw_spec(m, pose, car, paint, braking, s);
+    if kind == Vehicle::Coupe {
+        coupe::draw(m, pose, car, paint, braking);
+    } else {
+        coupe::draw_spec(m, pose, car, paint, braking, s);
+    }
     add_details(m, pose, kind, paint);
     m.model = Mat4::IDENTITY;
     m.kind = 0.;
@@ -555,6 +603,28 @@ pub fn draw_reflection(m: &mut Mesh, kind: Vehicle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn traffic_keeps_distinct_body_geometry_and_taxi_equipment() {
+        let mut counts = Vec::new();
+        for body_style in Vehicle::ALL {
+            let mut mesh = Mesh::default();
+            let mut car = SimCar::default();
+            car.body_style = body_style;
+            car.paint = 0xffc52b;
+            draw_traffic(&mut mesh, Mat4::IDENTITY, car);
+            assert!(!mesh.vs.is_empty());
+            assert!(mesh.vs.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+            counts.push(mesh.vs.len());
+        }
+        assert!(counts.windows(2).any(|p| p[0] != p[1]));
+        let mut taxi = Mesh::default();
+        let mut car = SimCar::default();
+        car.body_style = Vehicle::Sedan;
+        car.taxi = true;
+        car.paint = 0xffc52b;
+        draw_traffic(&mut taxi, Mat4::IDENTITY, car);
+        assert!(taxi.vs.len() > counts[1]);
+    }
     #[test]
     fn every_body_builds_finite_distinct_geometry() {
         let mut boxes = Vec::new();

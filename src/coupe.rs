@@ -398,6 +398,85 @@ fn rear(m: &mut Mesh, s: &Spec, paint: u32, brake: bool) {
 pub fn draw(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool) {
     draw_spec(m, pose, c, paint, brake, &COUPE);
 }
+/// Traffic uses the same silhouette stations and material boundaries at every
+/// viewing distance. A fixed tessellation avoids shape popping near the player.
+pub fn traffic_shell(m: &mut Mesh, pose: Mat4, c: Car, s: &Spec) {
+    m.model = pose;
+    for side in [-1., 1.] {
+        shell(
+            m,
+            14,
+            39,
+            |u, v| hull(s, u * 11., v * 13., side),
+            |u, v| hull_material(s, u * 11., v * 13., c.paint),
+        );
+        for z in [-1.39, 1.39] {
+            m.model = pose
+                * Mat4::from_translation(vec3(side * 0.895, 0.348, z))
+                * Mat4::from_rotation_y(if z < 0. { -c.turn * 0.57 } else { 0. });
+            m.kind = DARK;
+            m.disc(Vec3::ZERO, 0.345, 0.28, 0x161a20);
+            m.kind = METAL;
+            m.disc(Vec3::X * side * 0.149, 0.244, 0.012, 0x7c858b);
+            m.model *= Mat4::from_rotation_x(-c.spin);
+            for i in 0..5 {
+                let a = i as f32 * TAU / 5.;
+                m.beam(
+                    vec3(side * 0.16, 0., 0.),
+                    vec3(side * 0.16, a.cos() * 0.23, a.sin() * 0.23),
+                    0.031,
+                    0.031,
+                    0x303943,
+                );
+            }
+            m.model = pose;
+        }
+        // Mirrors stay attached to each body; fascia follows its own stations.
+        m.kind = PAINT;
+        m.taper(
+            vec3(side * 1.04, 0.94, -0.59),
+            vec3(0.19, 0.12, 0.23),
+            0.82,
+            c.paint,
+        );
+    }
+    for (z, width, height, rear) in [
+        (s.side[0].x - 0.012, s.side[0].y, s.top[0].x, false),
+        (
+            s.side[13].x + 0.012,
+            s.side[13].y,
+            0.14 + 0.57 * s.rear.y,
+            true,
+        ),
+    ] {
+        m.kind = DARK;
+        m.block(
+            vec3(0., height - 0.12, z),
+            vec3(width * 1.85, 0.13, 0.025),
+            0x101720,
+        );
+        m.kind = LIGHT;
+        m.block(
+            vec3(0., height - 0.10, z + if rear { 0.017 } else { -0.017 }),
+            vec3(
+                width * 1.80,
+                if rear && c.braking { 0.038 } else { 0.018 },
+                0.012,
+            ),
+            if rear { 0xff291c } else { 0xf4f5dd },
+        );
+        m.kind = DARK;
+        m.block(vec3(0., 0.28, z), vec3(width * 1.75, 0.15, 0.045), 0x1b222a);
+        m.kind = METAL;
+        m.block(
+            vec3(0., 0.40, z + if rear { 0.033 } else { -0.033 }),
+            vec3(0.37, 0.09, 0.008),
+            0xc5cbd0,
+        );
+    }
+    m.kind = 0.;
+    m.model = Mat4::IDENTITY;
+}
 /// Draw any body that shares the coupe's design language. `s` only changes
 /// the silhouette and glazing layout; the fascia, lamps, plate and bumper
 /// geometry stay recognisably the same family.
