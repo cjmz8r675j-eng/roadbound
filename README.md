@@ -121,9 +121,18 @@ With ray tracing on (the default, toggle with **L**), specular rays are traced t
   dive, heave and independent wheel travel. Class-sized oriented collision boxes
   transfer impulses by vehicle mass, preserve motion along glancing contacts,
   and produce spin and localized dents. Hit NPCs remain damaged wrecks rather
-  than resetting on the next frame. This is a planar rigid-body approximation,
-  **not a soft-body crash simulator**. **R** repairs/repositions the player and
-  clears wrecks.
+  than resetting on the next frame.
+- **Soft-body crashes:** player cars and NPCs have a 30-node, 167-beam deformable
+  structure, advanced with four substeps per 120 Hz physics tick. Actual contact
+  points load nearby nodes; beams stretch/compress, dissipate energy and acquire
+  permanent rest lengths beyond their yield threshold. Crumple zones are softer
+  than the passenger-cell rails. Bodywork, glass, hood and cabin follow the
+  structure, while wheels remain rigid assemblies attached to displaced mounts.
+  Collision bounds follow the crushed nodes and player ray reflections refresh
+  as the shape changes. Small elastic movement settles; plastic crushing stays.
+  **R** repairs/repositions the player, resets its structure and clears wrecks.
+  This is a lightweight soft-body chassis coupled to planar driving physics:
+  rollover dynamics, beam fracture and detachable body panels are not simulated.
 - **Particles:** impacts shed sparks and bouncing metal/glass fragments;
   off-road driving raises dust, and wet tires throw spray. The new particle
   system has a 512-particle cap and automatic expiry, alongside existing smoke.
@@ -172,6 +181,11 @@ mkdir -p work
 ```
 
 The smoke test uses scripted vehicle inputs and logs the separate USB state. On Azure Pass it scripts a burnout between frames 50 and 88 (gas and brake together) and saves extra quarter and chase camera frames showing the tire smoke and rubber marks. The live example prints input ranges for 100 seconds using the game's wheel module. The automated lap test simulates the vehicle on the offline loop with traffic disabled.
+
+For a repeatable physical barrier impact (no artificial dent values):
+`cargo run --release -- --smoke --crash-demo --vehicle SUV --no-hud`.
+This drives at approximately 97 km/h into a barrier and saves side-view captures
+to `work/crash-*.png`. Add `--no-rt` for the raster-only comparison.
 
 `--benchmark` skips screenshot capture and reports median, p95 and p99 wall-clock frame times after 20 warm-up frames. The reported render-submission time is **not** a GPU timer. The short-run baseline and limitations are in `PERFORMANCE.md`.
 
