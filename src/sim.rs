@@ -15,6 +15,7 @@ pub struct Input {
 }
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Car {
+    pub traffic_id: usize,
     /// Stable traffic identity, independent of player selection and distance.
     pub body_style: Vehicle,
     pub paint: u32,
@@ -37,6 +38,10 @@ pub struct Car {
     pitch_velocity: f32,
     /// Per-wheel vertical travel: left/right front, left/right rear.
     pub wheel_travel: Vec4,
+    pub impact_velocity: Vec2,
+    pub collision_spin: f32,
+    pub hit_speed: f32,
+    pub hit_normal: Vec2,
     pub rate: f32,
     pub slip: f32,
     /// Burnout intensity 0..1 (gas and brake held together at low speed).
@@ -92,7 +97,29 @@ impl Car {
             + severity * 1.8 * vec4(end.max(0.), (-end).max(0.), (-side).max(0.), side.max(0.)))
         .min(Vec4::ONE);
         self.damage = (self.damage + severity).min(1.);
+        self.hit_speed = closing;
+        self.hit_normal = normal;
+        self.heave_velocity += (closing * 0.018).min(0.5);
+        self.pitch_velocity += end * severity * 0.8;
+        self.roll_velocity += side * severity * 0.8;
         self.impact_cooldown = 0.25;
+    }
+    fn velocity(self) -> Vec2 {
+        fwd(self.yaw) * self.speed + self.impact_velocity
+    }
+    fn impulse(&mut self, delta: Vec2, lever: Vec2) {
+        let direction = fwd(self.yaw);
+        let velocity = self.velocity() + delta;
+        self.speed = velocity.dot(direction);
+        self.impact_velocity = velocity - direction * self.speed;
+        self.collision_spin += (lever.perp_dot(delta) * 0.12).clamp(-2., 2.);
+    }
+    fn static_contact(&mut self, normal: Vec2, lever: Vec2) {
+        let closing = -self.velocity().dot(normal);
+        if closing > 0. {
+            self.impact(normal, closing);
+            self.impulse(normal * closing * 1.08, lever);
+        }
     }
     pub fn spawn(w: &World, p: Vec2) -> Self {
         let (s, q, _) = w.near(p);
@@ -250,6 +277,49 @@ impl Car {
         }
     }
 }
+fn half_size(kind: Vehicle) -> Vec2 {
+    match kind.base() {
+        Vehicle::Pickup => vec2(1.06, 2.75),
+        Vehicle::Minivan => vec2(1.04, 2.55),
+        Vehicle::Suv | Vehicle::Wagon => vec2(1.04, 2.45),
+        Vehicle::Hatchback | Vehicle::Roadster => vec2(1., 2.05),
+        _ => vec2(1., 2.27),
+    }
+}
+fn mass(kind: Vehicle) -> f32 {
+    match kind.base() {
+        Vehicle::Suv | Vehicle::Pickup | Vehicle::Minivan => 2200.,
+        Vehicle::Hatchback | Vehicle::Roadster => 1250.,
+        _ => 1600.,
+    }
+}
+/// Oriented rectangle SAT. Cars are not collision circles: parallel lanes
+/// should clear each other while nose/tail and glancing hits remain distinct.
+fn car_contact(a: &Car, b: &Car) -> Option<(Vec2, f32)> {
+    let af = fwd(a.yaw);
+    let ar = right(af);
+    let bf = fwd(b.yaw);
+    let br = right(bf);
+    let ah = half_size(a.body_style);
+    let bh = half_size(b.body_style);
+    let delta = a.pos - b.pos;
+    let mut best = (Vec2::ZERO, f32::MAX);
+    for axis in [af, ar, bf, br] {
+        let extent_a = af.dot(axis).abs() * ah.y + ar.dot(axis).abs() * ah.x;
+        let extent_b = bf.dot(axis).abs() * bh.y + br.dot(axis).abs() * bh.x;
+        let penetration = extent_a + extent_b - delta.dot(axis).abs();
+        if penetration <= 0. {
+            return None;
+        }
+        if penetration < best.1 {
+            best = (
+                axis * if delta.dot(axis) >= 0. { 1. } else { -1. },
+                penetration,
+            );
+        }
+    }
+    Some(best)
+}
 #[derive(Clone, Copy)]
 struct Npc {
     road: usize,
@@ -390,6 +460,7 @@ pub struct Sim {
     pub peds: Vec<crate::ped::Ped>,
     ped_acc: f32,
     npc: Vec<Npc>,
+    wrecks: std::collections::HashMap<usize, Car>,
     /// Live tire smoke and rubber marks left behind by burnouts.
     pub smoke: Vec<Smoke>,
     pub skids: Vec<Skid>,
@@ -425,6 +496,7 @@ impl Sim {
             peds: crate::ped::spawn(w),
             ped_acc: 0.,
             npc: city_npc(w),
+            wrecks: Default::default(),
             smoke: vec![],
             skids: vec![],
             smoke_acc: 0.,
@@ -448,6 +520,7 @@ impl Sim {
         self.smoke.clear();
         self.skids.clear();
         self.skid_prev = [None; 2];
+        self.wrecks.clear();
     }
     pub fn start_race(&mut self, w: &World) {
         self.reset(w, w.start);
@@ -480,6 +553,7 @@ impl Sim {
                 let (_, e) = w.along(dist + 3.);
                 let v = (d + e).normalize_or(d) * dir;
                 self.traffic.push(Car {
+                    traffic_id: j,
                     body_style: Vehicle::ALL[j % Vehicle::ALL.len()],
                     paint: crate::car::COLORS[(j * 5 + 1) % crate::car::COLORS.len()],
                     pos: p + right(v) * 2.46,
@@ -519,6 +593,12 @@ impl Sim {
                 let offset = lane_offset(width, flow, n.lane);
                 if ahead > 0. && (relative.dot(right(travel)) - offset).abs() < 2.2 {
                     gap = gap.min(ahead);
+                }
+                for wreck in self.wrecks.values() {
+                    let delta = wreck.pos - at;
+                    if delta.dot(travel) > 0. && (delta.dot(right(travel)) - offset).abs() < 2.5 {
+                        gap = gap.min(delta.dot(travel));
+                    }
                 }
                 if gap < 9. + n.speed * 1.4 {
                     target_speed = target_speed.min(((gap - 6.).max(0.) * 0.6).min(n.cruise));
@@ -566,6 +646,7 @@ impl Sim {
                 if let Some((p, d, width)) = w.lane_at(n.road, n.s) {
                     let v = d * n.dir;
                     self.traffic.push(Car {
+                        traffic_id: id,
                         body_style: if id % 7 == 0 {
                             Vehicle::Sedan
                         } else {
@@ -592,6 +673,20 @@ impl Sim {
                 }
             }
         }
+        for car in &mut self.traffic {
+            if let Some(wreck) = self.wrecks.get_mut(&car.traffic_id) {
+                wreck.impact_cooldown = (wreck.impact_cooldown - DT).max(0.);
+                wreck.speed *= (-DT * 1.3).exp();
+                wreck.impact_velocity *= (-DT * 2.3).exp();
+                wreck.collision_spin *= (-DT * 3.).exp();
+                wreck.yaw += wreck.collision_spin * DT;
+                wreck.pos += wreck.velocity() * DT;
+                wreck.spin += wreck.speed * DT / 0.343;
+                wreck.braking = true;
+                wreck.suspension(w, 0., 0., false);
+                *car = *wreck;
+            }
+        }
         // Pedestrian paths cannot interact with the car at this distance.
         // Run them at 30 Hz; the renderer extrapolates the remainder.
         self.ped_acc += DT;
@@ -616,6 +711,10 @@ impl Sim {
         }
         self.last = self.car;
         let c = &mut self.car;
+        c.body_style = self.vehicle;
+        c.hit_speed = 0.;
+        c.impact_velocity *= (-DT * 2.8).exp();
+        c.collision_spin *= (-DT * 2.5).exp();
         c.impact_cooldown = (c.impact_cooldown - DT).max(0.);
         c.gearbox_drag = (c.gearbox_drag - 34. * DT).max(0.);
         c.select_gate(i.gate, i.clutch, i.five_speed);
@@ -791,9 +890,10 @@ impl Sim {
         c.slip += (slip.clamp(-0.38, 0.38) - c.slip) * (1. - (-DT * 6.).exp());
         let accel = (c.speed - old) / DT;
         c.suspension(w, accel, c.rate * c.speed, self.off);
-        c.yaw = diff(c.yaw + c.rate * DT * v.min(1.), 0.);
+        c.yaw = diff(c.yaw + (c.rate * v.min(1.) + c.collision_spin) * DT, 0.);
         let beta = (1.28 * c.rate / c.speed.abs().max(2.)) * c.speed.signum();
         c.pos += fwd(c.yaw + beta + c.slip) * c.speed * DT;
+        c.pos += c.impact_velocity * DT;
         c.distance += c.speed.abs() * DT;
         c.spin = (c.spin + c.speed * DT / 0.343) % TAU;
         // Rear tire rubber and smoke. Handbrake slides at speed also mark the
@@ -895,12 +995,8 @@ impl Sim {
         if w.city {
             for offset in [f * 1.12, -f * 1.12, Vec2::ZERO] {
                 if let Some((position, normal)) = w.wall_contact(c.pos + offset) {
-                    let closing = -(f * c.speed).dot(normal);
-                    c.impact(normal, closing);
+                    c.static_contact(normal, offset);
                     c.pos = position - offset;
-                    if closing > 0. {
-                        c.speed *= -0.13;
-                    }
                 }
             }
         }
@@ -909,24 +1005,35 @@ impl Sim {
                 let d = c.pos - p;
                 if d.length_squared() < (r + 1.05).powi(2) {
                     let normal = d.normalize_or(Vec2::X);
-                    let closing = -(fwd(c.yaw) * c.speed).dot(normal);
-                    if closing > 0. {
-                        c.impact(normal, closing);
-                        c.speed *= -0.13;
-                    }
+                    c.static_contact(normal, -normal);
                     c.pos = p + normal * (r + 1.06);
                 }
             }
         }
-        for other in &self.traffic {
-            if c.pos.distance_squared(other.pos) < 8.41 {
-                let d = (c.pos - other.pos).normalize_or(Vec2::X);
-                let velocity = c.speed * fwd(c.yaw);
-                c.impact(d, -(velocity - other.speed * fwd(other.yaw)).dot(d));
-                if velocity.dot(d) < 0. {
-                    c.speed *= -0.2
+        for other in &mut self.traffic {
+            if c.pos.distance_squared(other.pos) > 40. {
+                continue;
+            }
+            if let Some((normal, depth)) = car_contact(c, other) {
+                let closing = -(c.velocity() - other.velocity()).dot(normal);
+                let ma = mass(c.body_style);
+                let mb = mass(other.body_style);
+                if closing > 0. {
+                    let impulse = normal * (closing * 1.08 / (1. / ma + 1. / mb));
+                    let offset = other.pos - c.pos;
+                    let lever = (offset - normal * offset.dot(normal)).clamp_length_max(2.);
+                    c.impact(normal, closing);
+                    other.impact(-normal, closing);
+                    c.impulse(impulse / ma, lever);
+                    other.impulse(-impulse / mb, -lever);
+                    other.braking = true;
+                    self.wrecks.insert(other.traffic_id, *other);
                 }
-                c.pos = other.pos + d * 2.91;
+                c.pos += normal * (depth + 0.015) * (mb / (ma + mb));
+                other.pos -= normal * (depth + 0.015) * (ma / (ma + mb));
+                if let Some(wreck) = self.wrecks.get_mut(&other.traffic_id) {
+                    *wreck = *other;
+                }
             }
         }
         let water = !w.city && w.ground(c.pos) < -4.5;
@@ -975,6 +1082,45 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn collision_boxes_clear_parallel_lanes_and_preserve_tangential_motion() {
+        let mut a = Car::default();
+        let mut b = Car::default();
+        b.pos = vec2(3., 0.);
+        assert!(car_contact(&a, &b).is_none());
+        b.pos = vec2(0., -4.);
+        assert!(car_contact(&a, &b).is_some());
+        a.speed = 20.;
+        a.impact_velocity = vec2(8., 0.);
+        a.static_contact(-Vec2::X, vec2(0., -1.));
+        assert!(
+            (a.speed - 20.).abs() < 0.01,
+            "glancing scrape killed forward motion"
+        );
+        assert!(a.impact_velocity.x < 0.);
+        assert!(a.damage > 0. && a.collision_spin.abs() > 0.);
+    }
+    #[test]
+    fn hit_traffic_becomes_a_persistent_deformed_wreck() {
+        let w = straight();
+        let mut sim = Sim::new(&w);
+        sim.step(&w, Input::default(), true);
+        let target = sim.traffic[0];
+        sim.car.pos = target.pos - fwd(target.yaw) * 4.3;
+        sim.car.yaw = target.yaw;
+        sim.car.speed = target.speed + 18.;
+        for _ in 0..8 {
+            sim.step(&w, Input::default(), true);
+        }
+        assert!(!sim.wrecks.is_empty());
+        let wreck = sim.wrecks.values().next().unwrap();
+        assert!(wreck.damage > 0. && wreck.dents.max_element() > 0.);
+        let id = wreck.traffic_id;
+        for _ in 0..120 {
+            sim.step(&w, Input::default(), true);
+        }
+        assert!(sim.wrecks.contains_key(&id));
+    }
     #[test]
     fn suspension_is_damped_and_keeps_independent_wheel_travel_bounded() {
         let w = straight();

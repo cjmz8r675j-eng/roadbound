@@ -528,6 +528,7 @@ pub fn hood(m: &mut Mesh, kind: Vehicle, paint: u32) {
 }
 
 pub fn draw_traffic(m: &mut Mesh, pose: Mat4, car: SimCar) {
+    let first = m.vs.len();
     let Some(s) = spec(car.body_style) else {
         return;
     };
@@ -569,6 +570,7 @@ pub fn draw_traffic(m: &mut Mesh, pose: Mat4, car: SimCar) {
     }
     m.model = Mat4::IDENTITY;
     m.kind = 0.;
+    coupe::deform(&mut m.vs[first..], pose, car.dents);
 }
 
 pub fn draw(m: &mut Mesh, pose: Mat4, car: SimCar, kind: Vehicle, paint: u32, braking: bool) {
