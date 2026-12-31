@@ -6,6 +6,7 @@ mod dressing;
 mod engine;
 mod feedback;
 mod garage;
+mod houses;
 mod maps;
 mod mesh;
 mod particles;

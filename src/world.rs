@@ -507,53 +507,20 @@ pub fn tree(m: &mut Mesh, p: Vec3, size: f32, pine: bool, rng: &mut Rng) {
     m.kind = 0.;
 }
 fn chalet(m: &mut Mesh, pos: Vec3, yaw: f32, rng: &mut Rng) {
-    m.place(pos, yaw);
-    m.kind = 0.;
     let c = rng.pick(&[0xc8bfa7, 0xbeb1a2, 0xb29a82, 0xd3c5b8, 0xaca59a]);
-    m.kind = WALL;
     let roof = rng.pick(&[0x6f4234, 0x993d22, 0x424052, 0x60473e]);
-    m.block(vec3(0., 2., 0.), vec3(11., 10., 8.), c);
-    for s in [-1., 1.] {
-        m.tri(
-            vec3(-5.5, 7., s * 4.),
-            vec3(5.5, 7., s * 4.),
-            vec3(0., 10., s * 4.),
-            c,
-        );
-        m.kind = WOOD;
-        m.beam(vec3(0., 10., 0.), vec3(6.3 * s, 6.7, 0.), 9.6, 0.36, roof);
-        m.block(vec3(0., 5.38, 4.01 * s), vec3(11., 3.3, 0.049), 0x865c42);
-        m.block(vec3(0., 4.57, 4.91 * s), vec3(11.6, 0.12, 0.13), 0x593d2d);
-        for i in -22..=22 {
-            m.block(
-                vec3(i as f32 * 0.25, 4.12, 4.91 * s),
-                vec3(0.17, 0.91, 0.078),
-                0x724e37,
-            );
-        }
-        for row in [2., 5.3] {
-            for x in [-3.6, 0., 3.6] {
-                m.block(vec3(x, row, 4.05 * s), vec3(2., 1.88, 0.17), 0x483934);
-                m.kind = GLASS;
-                m.block(vec3(x, row, 4.17 * s), vec3(1.65, 1.55, 0.1), 0x34556a);
-                m.kind = WOOD;
-                m.block(
-                    vec3(x, row - 0.93, 4.24 * s),
-                    vec3(2.4, 0.14, 0.48),
-                    0xf3dfbc,
-                );
-                m.block(vec3(x, row, 4.25 * s), vec3(0.08, 1.61, 0.06), 0xe8cda8);
-            }
-            for z in [-2., 2.] {
-                m.block(vec3(s * 5.51, row, z), vec3(0.15, 1.65, 1.65), 0x304252);
-            }
-        }
-        m.block(vec3(0., 3.65, 4.35 * s), vec3(11.6, 0.25, 1.94), roof);
-        m.kind = WALL;
-    }
-    m.kind = 0.;
-    m.block(vec3(3., 8.9, 1.4), vec3(1., 3.2, 1.1), 0x9b8063);
-    m.model = Mat4::IDENTITY;
+    let pose = Mat4::from_translation(pos) * Mat4::from_rotation_y(-yaw);
+    crate::houses::draw(
+        m,
+        pose,
+        vec3(
+            rng.range(9.5, 11.5),
+            rng.range(7.4, 8.4),
+            rng.range(7.4, 8.5),
+        ),
+        c,
+        roof,
+    );
 }
 /// Deterministic physical barrier for crash-regression captures.
 pub fn crash_test() -> World {

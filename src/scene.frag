@@ -140,6 +140,12 @@ void main(){
     vec2 p=point.xz;
     vec3 base=tint;
     float film=0.;
+    if(m==28){
+        float row=point.y*5.4;
+        float seam=min(fract(row),1.-fract(row));
+        float joint=1.-smoothstep(.015,.015+max(fwidth(row),.02),seam);
+        base=tint*(.94+.07*noise(point.xz*2.7)-.08*joint);
+    }
     float puddle=0.;
     if(m==24){
         // Burnout rubber: matte, speckled and darker along worn streaks.

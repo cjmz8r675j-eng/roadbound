@@ -451,6 +451,36 @@ fn building(w: &mut World, ps: &[Vec2], h: f32, base: f32, c: u32, rng: &mut Rng
     let p = ps.iter().copied().sum::<Vec2>() / n as f32;
     let signed = area(ps);
     let sgn = if signed >= 0. { 1. } else { -1. };
+    // Small rectangular low-rise footprints get actual residential geometry,
+    // not a scaled commercial facade with ground-floor shop windows.
+    if (3.8..=10.5).contains(&h) && (25. ..=250.).contains(&(signed.abs() * 0.5)) {
+        let edge = ps
+            .iter()
+            .zip(ps.iter().cycle().skip(1))
+            .take(n)
+            .map(|(a, b)| *b - *a)
+            .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+            .unwrap_or(Vec2::X)
+            .normalize_or(Vec2::X);
+        let side = right(edge);
+        let mut lo = Vec2::splat(f32::MAX);
+        let mut hi = Vec2::splat(-f32::MAX);
+        for &point in ps {
+            let q = vec2(point.dot(edge), point.dot(side));
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        let span = hi - lo;
+        if span.min_element() > 4. && signed.abs() * 0.5 / (span.x * span.y) > 0.92 {
+            let middle = (lo + hi) * 0.5;
+            let center = edge * middle.x + side * middle.y;
+            let pose = Mat4::from_translation(xyz(center, base + 0.4))
+                * Mat4::from_rotation_y(-edge.y.atan2(edge.x));
+            let roof = rng.pick(&[0x69534a, 0x555b60, 0x7c4e39, 0x5b6156]);
+            crate::houses::draw(w.mesh(center), pose, vec3(span.x, h, span.y), c, roof);
+            return;
+        }
+    }
     // Facade class: masonry (brick/stone/plaster), glazed curtain wall, or
     // concrete ribbon-window offices. Taller buildings lean modern.
     let r = rng.f();
@@ -1727,6 +1757,16 @@ pub fn load(q: String, shift: Option<(Vec2, (f64, f64))>) -> Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_rectangular_city_homes_use_residential_geometry() {
+        let mut w = World::new("Homes", true);
+        let ring = [vec2(0., 0.), vec2(10., 0.), vec2(10., 8.), vec2(0., 8.)];
+        building(&mut w, &ring, 7.5, 0., 0xc8bba1, &mut Rng(42));
+        let vertices: Vec<_> = w.meshes.values().flat_map(|m| &m.vs).collect();
+        assert!(vertices.iter().any(|v| v.kind == HOUSE));
+        assert!(vertices.iter().any(|v| v.kind == GLASS));
+        assert!(vertices.iter().all(|v| v.pos.iter().all(|p| p.is_finite())));
+    }
     #[test]
     fn repeated_building_footprints_have_one_stable_identity() {
         let a = vec![vec2(0., 0.), vec2(12., 0.), vec2(12., 9.), vec2(0., 9.)];
