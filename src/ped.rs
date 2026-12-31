@@ -129,6 +129,12 @@ pub fn spawn(w: &World) -> Vec<Ped> {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         }
     }
+    out.retain(|p| {
+        p.position(w).is_some_and(|(at, _)| {
+            let (s, _, gap) = w.near(at);
+            gap > s.width * 0.5 + 0.25
+        })
+    });
     out
 }
 

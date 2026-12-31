@@ -433,6 +433,20 @@ fn city_npc(w: &World) -> Vec<Npc> {
             } else {
                 -1.
             };
+            if let Some((p, d, width)) = w.lane_at(road, s) {
+                let position = p + right(d * dir) * lane_offset(width, flow, 0.);
+                if position.distance(w.start) < 12.
+                    || out.iter().any(|n: &Npc| {
+                        w.lane_at(n.road, n.s).is_some_and(|(p, d, width)| {
+                            (p + right(d * n.dir) * lane_offset(width, w.oneway[n.road], n.lane))
+                                .distance_squared(position)
+                                < 42.25
+                        })
+                    })
+                {
+                    continue;
+                }
+            }
             out.push(Npc {
                 road,
                 s,
@@ -708,7 +722,17 @@ impl Sim {
                     }) || (self.car.pos.distance(at) < 2.1 && self.car.speed.abs() < 3.)
                 });
                 if !blocked {
+                    let old = *p;
                     p.step(DT * 4.);
+                    if p.path.is_none()
+                        && p.position(w).is_some_and(|(at, _)| {
+                            let (s, _, gap) = w.near(at);
+                            gap < s.width * 0.5 + 0.25
+                        })
+                    {
+                        *p = old;
+                        p.dir = -p.dir;
+                    }
                 }
             }
             self.ped_acc = 0.;
@@ -1090,6 +1114,24 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn traffic_spawns_clear_of_the_player_and_other_traffic() {
+        let w = straight();
+        let npc = city_npc(&w);
+        let positions: Vec<_> = npc
+            .iter()
+            .map(|n| {
+                let (p, d, width) = w.lane_at(n.road, n.s).unwrap();
+                p + right(d * n.dir) * lane_offset(width, w.oneway[n.road], n.lane)
+            })
+            .collect();
+        for (i, p) in positions.iter().enumerate() {
+            assert!(p.distance(w.start) >= 12.);
+            for q in &positions[..i] {
+                assert!(p.distance(*q) >= 6.5);
+            }
+        }
+    }
     #[test]
     fn collision_boxes_clear_parallel_lanes_and_preserve_tangential_motion() {
         let mut a = Car::default();

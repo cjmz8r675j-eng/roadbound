@@ -402,6 +402,25 @@ pub fn draw(m: &mut Mesh, pose: Mat4, c: Car, paint: u32, brake: bool) {
 /// viewing distance. A fixed tessellation avoids shape popping near the player.
 pub fn traffic_shell(m: &mut Mesh, pose: Mat4, c: Car, s: &Spec) {
     m.model = pose;
+    // Close both silhouette cross-sections. Lamps and bumper strips alone
+    // leave a hollow shell visible from behind a tall wagon/van.
+    for station in [0f32, 13.] {
+        let center = vec3(0., 0.149, s.side[station as usize].x);
+        for side in [-1., 1.] {
+            m.kind = PAINT;
+            for j in 0..22 {
+                let a = hull(s, j as f32 * 0.5, station, side);
+                let b = hull(s, (j + 1) as f32 * 0.5, station, side);
+                m.tri(center, a, b, c.paint);
+            }
+        }
+    }
+    m.kind = DARK;
+    m.block(
+        vec3(0., 0.20, (s.side[0].x + s.side[13].x) * 0.5),
+        vec3(s.side[6].y * 1.8, 0.09, s.side[13].x - s.side[0].x),
+        0x111820,
+    );
     for side in [-1., 1.] {
         shell(
             m,
