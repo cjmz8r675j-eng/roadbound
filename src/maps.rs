@@ -1089,6 +1089,39 @@ pub fn weather((lat, lon): (f64, f64)) -> mpsc::Receiver<Option<Weather>> {
     });
     rx
 }
+type RoadEdge = ((i32, i32), (i32, i32));
+fn unique_road_paths(
+    points: &[Vec2],
+    seen: &mut std::collections::HashSet<RoadEdge>,
+) -> Vec<Vec<Vec2>> {
+    let points = clean_polyline(points);
+    let mut paths = Vec::new();
+    let mut run = Vec::new();
+    for pair in points.windows(2) {
+        let key = |p: Vec2| {
+            let p = (p * 2.).round().as_ivec2();
+            (p.x, p.y)
+        };
+        let a = key(pair[0]);
+        let b = key(pair[1]);
+        let edge = if a <= b { (a, b) } else { (b, a) };
+        if a != b && seen.insert(edge) {
+            if run.is_empty() {
+                run.push(pair[0]);
+            }
+            run.push(pair[1]);
+        } else {
+            if run.len() >= 2 {
+                paths.push(std::mem::take(&mut run));
+            }
+            run.clear();
+        }
+    }
+    if run.len() >= 2 {
+        paths.push(run);
+    }
+    paths
+}
 pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     let (lat, lon) = if let Some(p) = at { p } else { lookup(q)? };
     let mut w = World::new(q, true);
@@ -1187,7 +1220,6 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                             continue;
                         }
                         let a = pts[0];
-                        let b = *pts.last().unwrap();
                         if l.name != "water"
                             && !pts.iter().any(|p| p.length_squared() < 882. * 882.)
                         {
@@ -1195,8 +1227,8 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                         }
                         match l.name.as_str() {
                             "transportation" => {
-                                let key = (a.round().as_ivec2(), b.round().as_ivec2(), pts.len());
-                                if !seen.insert(key) {
+                                let paths = unique_road_paths(&pts, &mut seen);
+                                if paths.is_empty() {
                                     continue;
                                 }
                                 let subclass =
@@ -1215,20 +1247,22 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                                     let n = if v.z != 0 { v.z } else { v.i };
                                     n.signum() as i8
                                 });
-                                w.road_with_rules(
-                                    match class {
-                                        "motorway" => "Motorway",
-                                        "primary" | "trunk" => "Main route",
-                                        "secondary" | "tertiary" => "Avenue",
-                                        "service" => "Access road",
-                                        _ => "Local street",
-                                    },
-                                    &pts,
-                                    width,
-                                    width > 8.,
-                                    flow,
-                                    freeway,
-                                );
+                                for path in paths {
+                                    w.road_with_rules(
+                                        match class {
+                                            "motorway" => "Motorway",
+                                            "primary" | "trunk" => "Main route",
+                                            "secondary" | "tertiary" => "Avenue",
+                                            "service" => "Access road",
+                                            _ => "Local street",
+                                        },
+                                        &path,
+                                        width,
+                                        width > 8.,
+                                        flow,
+                                        freeway,
+                                    );
+                                }
                             }
                             "building"
                                 if pts.len() >= 3
@@ -1318,6 +1352,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     if w.seg.is_empty() {
         return Err("No drivable streets nearby. Try another spot.");
     }
+    w.clean_road_surfaces();
     apply_street_names(&mut w, &names);
     // Look for a road that continues ahead of the car. A geocoder can
     // return a civic plaza right by the closed end of a service driveway.
@@ -1659,6 +1694,39 @@ pub fn load(q: String, shift: Option<(Vec2, (f64, f64))>) -> Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn road_cleanup_deduplicates_reversed_and_partial_tile_edges() {
+        let mut seen = std::collections::HashSet::new();
+        let points = [vec2(0., 0.), vec2(10., 0.), vec2(20., 0.)];
+        assert_eq!(unique_road_paths(&points, &mut seen).len(), 1);
+        let reversed = [points[2], points[1], points[0]];
+        assert!(unique_road_paths(&reversed, &mut seen).is_empty());
+        let extended = [points[1], points[2], vec2(30., 0.)];
+        assert_eq!(
+            unique_road_paths(&extended, &mut seen),
+            vec![vec![points[2], vec2(30., 0.)]]
+        );
+    }
+    #[test]
+    fn junction_cleanup_removes_crossing_paint_but_never_asphalt() {
+        let mut w = World::new("Junction", true);
+        w.road("A", &[vec2(-30., 0.), vec2(30., 0.)], 10., true);
+        w.road("B", &[vec2(0., -30.), vec2(0., 30.)], 10., true);
+        let count = |w: &World, kind: f32| {
+            w.meshes
+                .values()
+                .flat_map(|m| &m.vs)
+                .filter(|v| v.kind == kind)
+                .count()
+        };
+        let asphalt = count(&w, ASPHALT);
+        let stripes = count(&w, STRIPE);
+        let sidewalk = count(&w, 14.);
+        w.clean_road_surfaces();
+        assert_eq!(count(&w, ASPHALT), asphalt);
+        assert!(count(&w, STRIPE) < stripes);
+        assert!(count(&w, 14.) < sidewalk);
+    }
     #[test]
     fn coordinate_input_and_reprojection() {
         let center = lookup("43.73, 7.42").unwrap();

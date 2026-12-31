@@ -221,6 +221,11 @@ impl World {
         flow: i8,
         freeway: bool,
     ) {
+        let clean = clean_polyline(pts);
+        let pts = clean.as_slice();
+        if pts.len() < 2 {
+            return;
+        }
         let id = self.roads.len();
         self.roads.push(name.to_owned());
         self.oneway.push(flow);
@@ -374,6 +379,70 @@ impl World {
             self.route_len = length;
         }
     }
+    /// Remove curb sheets and road stripes that cut across another road's
+    /// pavement. Use a small spatial index instead of scanning every road for
+    /// every triangle; the actual asphalt surface is never removed.
+    pub fn clean_road_surfaces(&mut self) {
+        let mut grid: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
+        for &s in &self.seg {
+            let pad = Vec2::splat(s.width * 0.5 + 2.);
+            let lo = ((s.a.min(s.b) - pad) / 32.).floor().as_ivec2();
+            let hi = ((s.a.max(s.b) + pad) / 32.).floor().as_ivec2();
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    grid.entry((x, y)).or_default().push(s);
+                }
+            }
+        }
+        for mesh in self.meshes.values_mut() {
+            let old = std::mem::take(&mut mesh.vs);
+            for triangle in old.chunks_exact(3) {
+                let kind = triangle[0].kind;
+                let mut keep = true;
+                if kind == STRIPE || kind == 14. {
+                    let a = flat(Vec3::from(triangle[0].pos));
+                    let b = flat(Vec3::from(triangle[1].pos));
+                    let c = flat(Vec3::from(triangle[2].pos));
+                    let center = (a + b + c) / 3.;
+                    let key = (center / 32.).floor().as_ivec2();
+                    let edges = [b - a, c - b, a - c];
+                    let axis = edges
+                        .into_iter()
+                        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+                        .unwrap()
+                        .normalize_or(Vec2::X);
+                    if let Some(roads) = grid.get(&(key.x, key.y)) {
+                        keep = !roads.iter().any(|s| {
+                            let within = s.closest(center).distance(center) < s.width * 0.5 - 0.12;
+                            within && (kind == 14. || axis.dot(s.dir()).abs() < 0.90)
+                        });
+                    }
+                }
+                if keep {
+                    mesh.vs.extend_from_slice(triangle);
+                }
+            }
+        }
+    }
+}
+/// Remove zero-length points and tiny out-and-back survey spikes, not genuine
+/// bends or long hairpins.
+pub fn clean_polyline(points: &[Vec2]) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = Vec::new();
+    for &p in points {
+        if !p.is_finite() || out.last().is_some_and(|q| q.distance_squared(p) < 0.0225) {
+            continue;
+        }
+        if out.len() >= 2
+            && out[out.len() - 2].distance_squared(p) < 0.0625
+            && out.last().unwrap().distance(p) < 2.5
+        {
+            out.pop();
+            continue;
+        }
+        out.push(p);
+    }
+    out
 }
 fn wall_cell(p: Vec2) -> (i32, i32) {
     let cell = (p / 24.).floor().as_ivec2();
