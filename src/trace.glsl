@@ -74,6 +74,7 @@ void geometryRay(sampler2D hierarchy,vec3 ro,vec3 rd,float rough,bool model,inou
             float diff=max(0.,dot(normal,sun));
             hit=base*(vec3(.52,.6,.69)+vec3(.64,.54,.43)*diff)*(1.-night*.79);
             if(e.w==4.)hit=base*(model?1.27+brake:1.);
+            if(e.w==26.)hit=base*(1.2+night*2.2);
             if(model){
                 if(e.w==6.)hit=paint*(.41+.62*diff)*(1.-night*.77);
                 if(e.w==5.)hit=vec3(.065,.103,.134)*(1.-night*.68);

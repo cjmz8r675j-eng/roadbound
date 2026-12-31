@@ -387,6 +387,7 @@ void main(){
         if(abs(delta.y)<.44)c*=.175+.825*smoothstep(.0,.76,footprint);
     }
     if(m==4)c=tint*(1.09+night*.48);
+    if(m==26)c=tint*(1.2+night*2.2);
     if(m==5||m==6||m==10){
         float lod=m==10?2.25:(m==6?1.25:.88);
         vec3 env=d<36.?traceRay(point+norm*.012,refl,lod,false):environment(refl,lod);

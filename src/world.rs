@@ -735,5 +735,6 @@ pub fn coast() -> World {
         );
         m.model = Mat4::IDENTITY;
     }
+    crate::dressing::streets(&mut w);
     w
 }

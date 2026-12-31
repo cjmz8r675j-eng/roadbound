@@ -1622,6 +1622,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
             }
         }
     }
+    crate::dressing::streets(&mut w);
     Ok(w)
 }
 pub struct Job {

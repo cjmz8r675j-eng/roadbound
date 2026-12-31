@@ -57,6 +57,7 @@ pub const AWNING: f32 = 22.;
 pub const STONE: f32 = 23.;
 pub const SKID: f32 = 24.;
 pub const SMOKE: f32 = 25.;
+pub const NEON: f32 = 26.;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

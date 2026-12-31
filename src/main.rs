@@ -2,6 +2,7 @@ mod autopilot;
 mod car;
 mod coupe;
 mod custom_car;
+mod dressing;
 mod engine;
 mod feedback;
 mod garage;
