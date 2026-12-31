@@ -573,6 +573,23 @@ pub fn draw_traffic(m: &mut Mesh, pose: Mat4, car: SimCar) {
     coupe::deform(&mut m.vs[first..], pose, car.dents);
 }
 
+/// Low-cost ray proxies retain each traffic class's roof and load-area size.
+pub fn traffic_proxy(kind: Vehicle) -> (Vec3, Vec3) {
+    let s = spec(kind).unwrap_or(&coupe::COUPE);
+    let width = s.side.iter().map(|v| v.y).fold(0f32, f32::max);
+    let roof = s.top.iter().map(|v| v.x).fold(0f32, f32::max);
+    let length = s.side[0].x.abs().max(s.side[13].x.abs());
+    let (z, half_length, roof_width) = match kind {
+        Vehicle::Pickup => (-0.55, 0.85, 0.79),
+        Vehicle::Minivan => (0.15, 1.65, 0.84),
+        Vehicle::Suv | Vehicle::Wagon => (0.20, 1.43, 0.80),
+        Vehicle::Hatchback => (0.20, 1.15, 0.77),
+        Vehicle::Roadster => (-0.55, 0.10, 0.70),
+        _ => (0.10, 0.85, 0.74),
+    };
+    (vec3(width, roof, length), vec3(z, half_length, roof_width))
+}
+
 pub fn draw(m: &mut Mesh, pose: Mat4, car: SimCar, kind: Vehicle, paint: u32, braking: bool) {
     if let Vehicle::Custom(i) = kind {
         if let Some(import) = crate::custom_car::cars().get(i) {
@@ -605,6 +622,14 @@ pub fn draw_reflection(m: &mut Mesh, kind: Vehicle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn traffic_reflections_keep_class_proportions() {
+        let (coupe, _) = traffic_proxy(Vehicle::Coupe);
+        let (van, van_cabin) = traffic_proxy(Vehicle::Minivan);
+        let (truck, truck_cabin) = traffic_proxy(Vehicle::Pickup);
+        assert!(van.y > coupe.y && truck.z > coupe.z);
+        assert!(van_cabin.y > truck_cabin.y);
+    }
     #[test]
     fn traffic_keeps_distinct_body_geometry_and_taxi_equipment() {
         let mut counts = Vec::new();

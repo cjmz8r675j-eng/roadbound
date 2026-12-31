@@ -434,9 +434,11 @@ impl Renderer {
             val(g, self.prog, "brake", frame.braking as u8 as f32);
             vec(g, self.prog, "paint", col(frame.paint));
             val(g, self.prog, "movingCount", frame.moving.len() as f32);
-            for (i, (inverse, color)) in frame.moving.iter().enumerate() {
+            for (i, (inverse, color, bounds, cabin)) in frame.moving.iter().enumerate() {
                 mat(g, self.prog, &format!("trafficMatrix[{i}]"), *inverse);
                 vec(g, self.prog, &format!("trafficPaint[{i}]"), *color);
+                vec(g, self.prog, &format!("trafficShape[{i}]"), *bounds);
+                vec(g, self.prog, &format!("trafficCabin[{i}]"), *cabin);
             }
             vec(g, self.prog, "resolution", vec3(v.w as f32, v.h as f32, 0.));
             val(g, self.prog, "viewportX", x as f32);

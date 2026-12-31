@@ -31,7 +31,7 @@ pub struct Frame {
     pub braking: bool,
     pub vehicle: Vehicle,
     pub view: View,
-    pub moving: Vec<(Mat4, Vec3)>,
+    pub moving: Vec<(Mat4, Vec3, Vec3, Vec3)>,
 }
 impl Frame {
     pub fn vr_view(&self, eye: crate::vr::Eye) -> View {
@@ -293,7 +293,10 @@ pub fn camera(
             .enumerate()
             .filter(|(_, t)| t.pos.distance_squared(c.pos) < 84. * 84.)
             .take(8)
-            .map(|(_, t)| (t.pose(w).inverse(), col(t.paint)))
+            .map(|(_, t)| {
+                let (bounds, cabin) = crate::vehicle::traffic_proxy(t.body_style);
+                (t.pose(w).inverse(), col(t.paint), bounds, cabin)
+            })
             .collect(),
         view: View {
             vp,

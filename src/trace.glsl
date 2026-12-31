@@ -1,6 +1,6 @@
 uniform sampler2D nodes,trees,carNodes;
 uniform mat4 invCar,carPose,trafficMatrix[8];
-uniform vec3 trafficPaint[8];
+uniform vec3 trafficPaint[8],trafficShape[8],trafficCabin[8];
 uniform float movingCount;
 uniform vec3 paint;
 uniform float brake,tracing,wet;
@@ -15,11 +15,12 @@ float boxHit(vec3 origin,vec3 inverseDir,vec3 center,vec3 halfSize){
     float farT=min(t1.x,min(t1.y,t1.z));
     return nearT>0. && nearT<farT?nearT:1e5;
 }
-void vehicleRay(mat4 local,vec3 bodyColor,float braking,vec3 ro,vec3 rd,inout float best,inout vec3 radiance,inout float hitKind){
+void vehicleRay(mat4 local,vec3 bodyColor,vec3 shape,vec3 cab,float braking,vec3 ro,vec3 rd,inout float best,inout vec3 radiance,inout float hitKind){
     vec3 o=(local*vec4(ro,1.)).xyz,d=mat3(local)*rd;
     vec3 idir=1./(d+vec3(.0000001));
-    float body=boxHit(o,idir,vec3(0.,.51,0.),vec3(.972,.348,2.18));
-    float cabin=boxHit(o,idir,vec3(0.,1.06,.14),vec3(.739,.246,.781));
+    float body=boxHit(o,idir,vec3(0.,.51,0.),vec3(shape.x,.348,shape.z));
+    float ch=max(.02,(shape.y-.80)*.5);
+    float cabin=boxHit(o,idir,vec3(0.,.80+ch,cab.x),vec3(cab.z,ch,cab.y));
     float wheel=boxHit(vec3(abs(o.x),o.y,o.z),vec3(sign(o.x),1.,1.)*idir,vec3(.874,.32,1.39),vec3(.146,.32,.297));
     float t=min(wheel,min(cabin,body));
     if(t>=best)return;
@@ -28,9 +29,9 @@ void vehicleRay(mat4 local,vec3 bodyColor,float braking,vec3 ro,vec3 rd,inout fl
     hitKind=-1.;
     radiance=(t==body?bodyColor*.62:vec3(.08,.096,.11))*(1.-night*.7);
     if(h.y<.28)radiance=vec3(.038);
-    if(h.z>2.15&&abs(h.y-.71)<.048&&abs(h.x)<.93)
+    if(h.z>shape.z-.04&&abs(h.y-.71)<.048&&abs(h.x)<shape.x*.95)
         radiance=vec3(1.36,.044,.017)*(.86+braking*1.6);
-    if(h.z< -2.15&&abs(h.y-.61)<.069&&abs(h.x)>.49)radiance=vec3(1.38,1.36,1.2);
+    if(h.z< -shape.z+.04&&abs(h.y-.61)<.069&&abs(h.x)>.49)radiance=vec3(1.38,1.36,1.2);
 }
 // Follow a specular ray through a world-space BVH. Triangle data contains
 // a vertex and two edges for two-sided Moller-Trumbore intersections.
@@ -129,8 +130,10 @@ bool trafficOccluded(vec3 ro,vec3 rd,float maxT){
     for(int k=0;k<int(movingCount);k++){
         vec3 o=(trafficMatrix[k]*vec4(ro,1.)).xyz,d=mat3(trafficMatrix[k])*rd;
         vec3 idir=1./(d+vec3(.0000001));
-        float body=boxHit(o,idir,vec3(0.,.51,0.),vec3(.972,.348,2.18));
-        float cabin=boxHit(o,idir,vec3(0.,1.06,.14),vec3(.739,.246,.781));
+        vec3 shape=trafficShape[k],cab=trafficCabin[k];
+        float ch=max(.02,(shape.y-.80)*.5);
+        float body=boxHit(o,idir,vec3(0.,.51,0.),vec3(shape.x,.348,shape.z));
+        float cabin=boxHit(o,idir,vec3(0.,.80+ch,cab.x),vec3(cab.z,ch,cab.y));
         if(min(body,cabin)<maxT)return true;
     }
     return false;
@@ -182,7 +185,7 @@ vec3 traceCore(vec3 ro,vec3 rd,float rough,bool road,float maxDist,inout float h
         if(gate<best || (abs(localO.x)<1.35 && abs(localO.z)<3.))
             geometryRay(carNodes,localO,localD,rough,true,best,hit,hitN,hitKind,hitModel);
     }
-    for(int k=0;k<int(movingCount);k++)vehicleRay(trafficMatrix[k],trafficPaint[k],0.,ro,rd,best,hit,hitKind);
+    for(int k=0;k<int(movingCount);k++)vehicleRay(trafficMatrix[k],trafficPaint[k],trafficShape[k],trafficCabin[k],0.,ro,rd,best,hit,hitKind);
     geometryRay(nodes,ro,rd,rough,false,best,hit,hitN,hitKind,hitModel);
     hitDist=best;
     return mix(hit,env,smoothstep(reach*.59,reach,best));
