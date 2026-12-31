@@ -47,7 +47,11 @@ pub fn spawn(w: &World) -> Vec<Ped> {
     let mut rng = Rng(0x71ed5);
     let mut seed = 0x9e3779b9u32;
     if w.city {
-        let cands = w.road_candidates(w.start, 18.);
+        let cands: Vec<_> = w
+            .road_candidates(w.start, 18.)
+            .into_iter()
+            .filter(|(road, _, _)| !w.is_freeway(*road))
+            .collect();
         let near = w.near(w.start).0;
         let s0 = near.start + (w.start - near.a).dot(near.dir());
         for (idx, &(road, _dist, len)) in cands.iter().take(74).enumerate() {
@@ -132,7 +136,7 @@ pub fn spawn(w: &World) -> Vec<Ped> {
     out.retain(|p| {
         p.position(w).is_some_and(|(at, _)| {
             let (s, _, gap) = w.near(at);
-            gap > s.width * 0.5 + 0.25
+            gap > s.width * 0.5 + 0.25 && !w.is_freeway(s.road)
         })
     });
     out

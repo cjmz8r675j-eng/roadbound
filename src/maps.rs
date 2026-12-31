@@ -1142,7 +1142,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                 for f in &l.features {
                     let class = l.get(f, "class").map(|v| v.s.as_str()).unwrap_or("");
                     let width = match class {
-                        "motorway" | "trunk" => 13.,
+                        "motorway" | "trunk" | "motorway_link" | "trunk_link" => 13.,
                         "primary" | "secondary" => 11.4,
                         "tertiary" => 9.8,
                         "minor" | "residential" | "unclassified" | "living_street" => 8.,
@@ -1199,7 +1199,23 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                                 if !seen.insert(key) {
                                     continue;
                                 }
-                                w.road(
+                                let subclass =
+                                    l.get(f, "subclass").map(|v| v.s.as_str()).unwrap_or("");
+                                let freeway = matches!(
+                                    class,
+                                    "motorway" | "trunk" | "motorway_link" | "trunk_link"
+                                ) || matches!(
+                                    subclass,
+                                    "motorway" | "trunk" | "motorway_link" | "trunk_link"
+                                ) || l
+                                    .get(f, "ramp")
+                                    .is_some_and(|v| v.i != 0 || v.z != 0 || v.u != 0);
+                                // Signed flow is relative to the digitized line.
+                                let flow = l.get(f, "oneway").map_or(0, |v| {
+                                    let n = if v.z != 0 { v.z } else { v.i };
+                                    n.signum() as i8
+                                });
+                                w.road_with_rules(
                                     match class {
                                         "motorway" => "Motorway",
                                         "primary" | "trunk" => "Main route",
@@ -1210,16 +1226,9 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                                     &pts,
                                     width,
                                     width > 8.,
+                                    flow,
+                                    freeway,
                                 );
-                                // OpenMapTiles encodes direction as signed
-                                // `oneway` relative to the digitized line.
-                                let flow = l.get(f, "oneway").map_or(0, |v| {
-                                    let n = if v.z != 0 { v.z } else { v.i };
-                                    n.signum() as i8
-                                });
-                                if let Some(last) = w.oneway.last_mut() {
-                                    *last = flow;
-                                }
                             }
                             "building"
                                 if pts.len() >= 3

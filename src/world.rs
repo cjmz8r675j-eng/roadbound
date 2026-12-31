@@ -28,6 +28,8 @@ pub struct World {
     /// Permitted OSM travel direction along each road path: +1 forward, -1
     /// backward, 0 for ordinary two-way streets.
     pub oneway: Vec<i8>,
+    /// Controlled-access roads and ramps are reserved for the player.
+    pub freeway: Vec<bool>,
     pub road_len: Vec<f32>,
     pub seg: Vec<Segment>,
     pub meshes: HashMap<(i32, i32), Mesh>,
@@ -79,6 +81,7 @@ impl World {
             worldcover: false,
             roads: vec![],
             oneway: vec![],
+            freeway: vec![],
             road_len: vec![],
             seg: vec![],
             meshes: HashMap::new(),
@@ -204,9 +207,24 @@ impl World {
         out
     }
     pub fn road(&mut self, name: &str, pts: &[Vec2], width: f32, mark: bool) {
+        self.road_with_rules(name, pts, width, mark, 0, false);
+    }
+    pub fn is_freeway(&self, road: usize) -> bool {
+        self.freeway.get(road).copied().unwrap_or(false)
+    }
+    pub fn road_with_rules(
+        &mut self,
+        name: &str,
+        pts: &[Vec2],
+        width: f32,
+        mark: bool,
+        flow: i8,
+        freeway: bool,
+    ) {
         let id = self.roads.len();
         self.roads.push(name.to_owned());
-        self.oneway.push(0);
+        self.oneway.push(flow);
+        self.freeway.push(freeway);
         self.road_len.push(0.);
         let mut length = 0.;
         let mut path = vec![];
@@ -310,7 +328,7 @@ impl World {
                 if city { 0xb9b7aa } else { 0xbba68a },
                 GRAVEL,
             );
-            if city {
+            if city && !freeway {
                 for side in [-1., 1.] {
                     let a = side * (hw + 0.1);
                     let b = side * (hw + 1.58);
@@ -332,7 +350,13 @@ impl World {
                     while dash < len {
                         let a = pa.lerp(pb, dash / len) + Vec3::Y * 0.015;
                         let b = pa.lerp(pb, ((dash + 3.) / len).min(1.)) + Vec3::Y * 0.015;
-                        m.quad(a - v, a + v, b + v, b - v, 0xffdc83);
+                        m.quad(
+                            a - v,
+                            a + v,
+                            b + v,
+                            b - v,
+                            if flow != 0 { 0xf1efdf } else { 0xffdc83 },
+                        );
                         dash += 8.;
                     }
                     dash -= len;

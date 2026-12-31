@@ -437,7 +437,7 @@ fn continue_road(w: &World, n: &mut Npc) -> bool {
     let mut best = None;
     let mut score = -0.35f32;
     for e in &w.seg {
-        if e.road == n.road {
+        if e.road == n.road || w.is_freeway(e.road) {
             continue;
         }
         let q = e.closest(p);
@@ -481,7 +481,11 @@ fn city_npc(w: &World) -> Vec<Npc> {
     }
     let mut out = Vec::new();
     let mut rng = Rng(0x51a7);
-    let cands = w.road_candidates(w.start, 24.);
+    let cands: Vec<_> = w
+        .road_candidates(w.start, 24.)
+        .into_iter()
+        .filter(|(road, _, _)| !w.is_freeway(*road))
+        .collect();
     let near = w.near(w.start).0;
     let s0 = near.start + (w.start - near.a).dot(near.dir());
     for (idx, &(road, _dist, len)) in cands.iter().take(86).enumerate() {
@@ -521,6 +525,7 @@ fn city_npc(w: &World) -> Vec<Npc> {
             if let Some((p, d, width)) = w.lane_at(road, s) {
                 let position = p + right(d * dir) * lane_offset(width, flow, 0.);
                 if position.distance(w.start) < 12.
+                    || w.is_freeway(w.near(position).0.road)
                     || out.iter().any(|n: &Npc| {
                         w.lane_at(n.road, n.s).is_some_and(|(p, d, width)| {
                             (p + right(d * n.dir) * lane_offset(width, w.oneway[n.road], n.lane))
@@ -671,6 +676,9 @@ impl Sim {
             // City NPC traffic drives its own lane along real OSM road paths.
             let snapshot = self.npc.clone();
             for (id, n) in self.npc.iter_mut().enumerate() {
+                if w.is_freeway(n.road) {
+                    continue;
+                }
                 let Some((at, heading, width)) = w.lane_at(n.road, n.s) else {
                     continue;
                 };
@@ -814,7 +822,7 @@ impl Sim {
                     if p.path.is_none()
                         && p.position(w).is_some_and(|(at, _)| {
                             let (s, _, gap) = w.near(at);
-                            gap < s.width * 0.5 + 0.25
+                            gap < s.width * 0.5 + 0.25 || w.is_freeway(s.road)
                         })
                     {
                         *p = old;
@@ -1226,6 +1234,40 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn freeway_is_empty_of_npc_cars_and_pedestrians() {
+        let mut w = World::new("Freeway", true);
+        w.road_with_rules(
+            "Freeway",
+            &[vec2(0., 500.), vec2(0., -500.)],
+            13.,
+            true,
+            1,
+            true,
+        );
+        w.road(
+            "Local street",
+            &[vec2(35., 500.), vec2(35., -500.)],
+            8.,
+            true,
+        );
+        let mut sim = Sim::new(&w);
+        assert!(!sim.npc.is_empty() && !sim.peds.is_empty());
+        assert!(sim.npc.iter().all(|n| !w.is_freeway(n.road)));
+        assert!(
+            sim.peds
+                .iter()
+                .all(|p| p.path.is_some() || !w.is_freeway(p.road))
+        );
+        for _ in 0..240 {
+            sim.step(&w, Input::default(), true);
+        }
+        assert!(
+            sim.traffic
+                .iter()
+                .all(|car| !w.is_freeway(w.near(car.pos).0.road))
+        );
+    }
     #[test]
     fn keyboard_brakes_before_reversing_and_returns_to_drive() {
         let w = straight();

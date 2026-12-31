@@ -66,6 +66,7 @@ pub fn streets(w: &mut World) {
     let roads: Vec<_> = w
         .road_candidates(w.start, 65.)
         .into_iter()
+        .filter(|(road, _, _)| !w.is_freeway(*road))
         .take(if w.city { 52 } else { 1 })
         .collect();
     for (id, (road, _, len)) in roads.into_iter().enumerate() {
