@@ -473,6 +473,18 @@ pub fn traffic_shell(m: &mut Mesh, pose: Mat4, c: Car, s: &Spec) {
             vec3(0.37, 0.09, 0.008),
             0xc5cbd0,
         );
+        if c.indicator != 0 {
+            m.kind = LIGHT;
+            m.block(
+                vec3(
+                    c.indicator as f32 * width * 0.84,
+                    height - 0.06,
+                    z + if rear { 0.024 } else { -0.024 },
+                ),
+                vec3(0.12, 0.045, 0.015),
+                0xffa313,
+            );
+        }
     }
     m.kind = 0.;
     m.model = Mat4::IDENTITY;

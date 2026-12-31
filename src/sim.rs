@@ -20,6 +20,8 @@ pub struct Car {
     pub paint: u32,
     pub taxi: bool,
     pub braking: bool,
+    /// -1 left, +1 right, 0 off (traffic lane-change lamps).
+    pub indicator: i8,
     pub pos: Vec2,
     pub yaw: f32,
     pub speed: f32,
@@ -204,6 +206,66 @@ struct Npc {
     dir: f32,
     speed: f32,
     len: f32,
+    cruise: f32,
+    lane: f32,
+    lane_goal: f32,
+    next_change: f32,
+}
+fn lane_offset(width: f32, flow: i8, lane: f32) -> f32 {
+    if flow != 0 && width >= 9. {
+        width * (0.25 - 0.5 * lane)
+    } else if width >= 14. {
+        width * (0.34 - 0.22 * lane)
+    } else {
+        width * 0.218
+    }
+}
+/// Continue across an endpoint onto a connected, permitted carriageway. Never
+/// wrap a city polyline to an unrelated start point or enter against one-way flow.
+fn continue_road(w: &World, n: &mut Npc) -> bool {
+    let end = if n.dir > 0. { n.len - 0.01 } else { 0.01 };
+    let Some((p, tangent, _)) = w.lane_at(n.road, end) else {
+        return false;
+    };
+    let incoming = tangent * n.dir;
+    let mut best = None;
+    let mut score = -0.35f32;
+    for e in &w.seg {
+        if e.road == n.road {
+            continue;
+        }
+        let q = e.closest(p);
+        if q.distance_squared(p) > 36. {
+            continue;
+        }
+        let flow = w.oneway[e.road];
+        for dir in [1f32, -1.] {
+            if flow != 0 && dir != flow as f32 {
+                continue;
+            }
+            let s = e.start + (q - e.a).dot(e.dir());
+            let len = w.road_len[e.road];
+            if (dir > 0. && s > len - 4.) || (dir < 0. && s < 4.) {
+                continue;
+            }
+            let alignment = incoming.dot(e.dir() * dir);
+            if alignment > score {
+                score = alignment;
+                best = Some((e.road, s, len, dir));
+            }
+        }
+    }
+    if let Some((road, s, len, dir)) = best {
+        n.road = road;
+        n.s = s;
+        n.len = len;
+        n.dir = dir;
+        n.lane = 0.;
+        n.lane_goal = 0.;
+        true
+    } else {
+        false
+    }
 }
 /// Deterministic city traffic: several cars on the spawn road ahead of the
 /// player plus others spread over nearby and outlying streets.
@@ -256,6 +318,10 @@ fn city_npc(w: &World) -> Vec<Npc> {
                 dir,
                 speed: rng.range(6.5, 12.5),
                 len,
+                cruise: rng.range(7.5, 13.5),
+                lane: 0.,
+                lane_goal: 0.,
+                next_change: rng.range(5., 20.),
             });
         }
     }
@@ -372,12 +438,77 @@ impl Sim {
             }
         } else if traffic && w.city {
             // City NPC traffic drives its own lane along real OSM road paths.
+            let snapshot = self.npc.clone();
             for (id, n) in self.npc.iter_mut().enumerate() {
+                let Some((at, heading, width)) = w.lane_at(n.road, n.s) else {
+                    continue;
+                };
+                let flow = w.oneway[n.road];
+                let travel = heading * n.dir;
+                let mut target_speed = n.cruise;
+                let mut gap = f32::MAX;
+                for (other_id, other) in snapshot.iter().enumerate() {
+                    if other_id == id
+                        || other.road != n.road
+                        || other.dir != n.dir
+                        || (other.lane - n.lane).abs() > 0.45
+                    {
+                        continue;
+                    }
+                    let ds = (other.s - n.s) * n.dir;
+                    if ds > 0. {
+                        gap = gap.min(ds);
+                    }
+                }
+                // Player-aware headway, including a stopped player in our lane.
+                let relative = self.car.pos - at;
+                let ahead = relative.dot(travel);
+                let offset = lane_offset(width, flow, n.lane);
+                if ahead > 0. && (relative.dot(right(travel)) - offset).abs() < 2.2 {
+                    gap = gap.min(ahead);
+                }
+                if gap < 9. + n.speed * 1.4 {
+                    target_speed = target_speed.min(((gap - 6.).max(0.) * 0.6).min(n.cruise));
+                }
+                let multilane = (flow != 0 && width >= 9.) || width >= 14.;
+                if multilane && self.clock > n.next_change && (n.lane - n.lane_goal).abs() < 0.02 {
+                    let goal = 1. - n.lane_goal;
+                    let clear = snapshot.iter().enumerate().all(|(j, o)| {
+                        j == id
+                            || o.road != n.road
+                            || o.dir != n.dir
+                            || (o.s - n.s).abs() > 12. + n.speed * 1.5
+                            || (o.lane - goal).abs() > 0.45
+                    });
+                    let player_clear = ahead.abs() > 18.
+                        || (relative.dot(right(travel)) - lane_offset(width, flow, goal)).abs()
+                            > 2.8;
+                    if clear && player_clear && n.s > 20. && n.s < n.len - 25. {
+                        n.lane_goal = goal;
+                    }
+                    n.next_change = self.clock + 9. + (id % 9) as f32;
+                }
+                let indicator = if (n.lane_goal - n.lane).abs() > 0.03 {
+                    if n.lane_goal > n.lane { -1 } else { 1 }
+                } else {
+                    0
+                };
+                n.lane += (n.lane_goal - n.lane).clamp(-DT * 0.32, DT * 0.32);
+                // Slow at endpoints and negotiate the connection without teleporting.
+                let to_end = if n.dir > 0. { n.len - n.s } else { n.s };
+                if to_end < 18. {
+                    target_speed = target_speed.min(4.);
+                }
+                let old_speed = n.speed;
+                n.speed += (target_speed - n.speed).clamp(-DT * 6., DT * 2.);
                 n.s += n.dir * n.speed * DT;
-                if n.s > n.len {
-                    n.s -= n.len;
-                } else if n.s < 0. {
-                    n.s += n.len;
+                if (n.s > n.len - 0.05 || n.s < 0.05) && !continue_road(w, n) {
+                    n.s = n.s.clamp(0.05, n.len - 0.05);
+                    n.speed = 0.;
+                    // A two-way dead end can turn around; a one-way may not.
+                    if w.oneway[n.road] == 0 {
+                        n.dir = -n.dir;
+                    }
                 }
                 if let Some((p, d, width)) = w.lane_at(n.road, n.s) {
                     let v = d * n.dir;
@@ -393,7 +524,13 @@ impl Sim {
                             crate::car::COLORS[(id * 5 + 1) % crate::car::COLORS.len()]
                         },
                         taxi: id % 7 == 0,
-                        pos: p + right(v) * width * 0.218,
+                        braking: n.speed < old_speed - DT,
+                        indicator: if (self.clock * 1.6).fract() < 0.55 {
+                            indicator
+                        } else {
+                            0
+                        },
+                        pos: p + right(v) * lane_offset(width, w.oneway[n.road], n.lane),
                         yaw: angle(v),
                         speed: n.speed,
                         spin: self.clock * n.dir * 39.,
@@ -773,6 +910,41 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn traffic_connects_roads_without_entering_a_oneway_backwards() {
+        let mut w = World::new("Junction", true);
+        w.road("Approach", &[vec2(0., 50.), Vec2::ZERO], 10., true);
+        w.road("Continue", &[Vec2::ZERO, vec2(0., -80.)], 10., true);
+        w.oneway[1] = 1;
+        let mut n = Npc {
+            road: 0,
+            s: 50.,
+            dir: 1.,
+            speed: 4.,
+            len: 50.,
+            cruise: 10.,
+            lane: 0.,
+            lane_goal: 0.,
+            next_change: 0.,
+        };
+        assert!(continue_road(&w, &mut n));
+        assert_eq!(n.road, 1);
+        assert_eq!(n.dir, 1.);
+        w.oneway[1] = -1;
+        n.road = 0;
+        n.len = 50.;
+        n.dir = 1.;
+        assert!(!continue_road(&w, &mut n));
+    }
+    #[test]
+    fn multilane_offsets_stay_in_the_permitted_carriageway() {
+        for lane in [0., 0.25, 0.5, 0.75, 1.] {
+            assert!(lane_offset(14., 0, lane) > 1.5);
+            assert!(lane_offset(14., 0, lane) < 6.);
+            assert!(lane_offset(10., 1, lane).abs() < 4.);
+            assert_eq!(lane_offset(8., 0, lane), 8. * 0.218);
+        }
+    }
     fn straight() -> World {
         let mut w = World::new("Test", true);
         w.road("Street", &[vec2(0., 500.), vec2(0., -500.)], 10., true);
