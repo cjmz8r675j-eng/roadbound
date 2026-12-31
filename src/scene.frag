@@ -456,6 +456,9 @@ void main(){
     if(ax>1.95&&m!=4&&m!=8)c+=night*min(base,vec3(.68))*vec3(1.39,1.44,1.47)*lamp*(1.-smoothstep(11.,74.,ax));
     vec3 fog=mix(vec3(.65,.73,.797),vec3(.07,.113,.186),night);
     float f=1.-exp(-max(d-12.,0.)*(.00151+night*.0011));
+    // Fully blend distant geometry before its batch is culled, preventing
+    // visible buildings from abruptly appearing at a fixed cell boundary.
+    f=max(f,smoothstep(740.,900.,d));
     c=mix(c,fog,m==3?f*.15:f);
     outputColor=vec4(grade(c,(gl_FragCoord.xy-vec2(viewportX,0.))/resolution.xy*2.-1.),1.);
 }

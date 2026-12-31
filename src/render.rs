@@ -3,6 +3,19 @@ use glam::*;
 use glow::{self as gl, HasContext};
 type C = gl::Context;
 type P = gl::Program;
+fn batch_bounds(vertices: &[Vertex]) -> (Vec2, f32) {
+    if vertices.is_empty() {
+        return (Vec2::ZERO, 0.);
+    }
+    let mut lo = Vec2::splat(f32::MAX);
+    let mut hi = Vec2::splat(-f32::MAX);
+    for v in vertices {
+        let p = flat(Vec3::from(v.pos));
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    ((lo + hi) * 0.5, lo.distance(hi) * 0.5)
+}
 fn bytes<T>(s: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
 }
@@ -36,22 +49,19 @@ fn program(g: &C, v: &str, f: &str, names: &[&str]) -> P {
 pub struct Scene {
     v: Vec<Vertex>,
     tree: Vec<[f32; 4]>,
-    ranges: Vec<(Vec2, i32, i32)>,
+    ranges: Vec<(Vec2, f32, i32, i32)>,
     city: bool,
 }
 impl Scene {
     pub fn prepare(w: &mut World) -> Self {
         let mut v = std::mem::take(&mut w.large.vs);
-        let mut ranges = vec![(Vec2::ZERO, 0, v.len() as i32)];
+        let mut ranges = vec![(Vec2::ZERO, -1., 0, v.len() as i32)];
         v.reserve(w.meshes.values().map(|m| m.vs.len()).sum());
         let mut cells: Vec<_> = w.meshes.drain().collect();
         cells.sort_unstable_by_key(|(key, _)| *key);
-        for ((x, y), m) in cells {
-            ranges.push((
-                (vec2(x as f32, y as f32) + Vec2::splat(0.5)) * CELL,
-                v.len() as i32,
-                m.vs.len() as i32,
-            ));
+        for (_, m) in cells {
+            let (center, radius) = batch_bounds(&m.vs);
+            ranges.push((center, radius, v.len() as i32, m.vs.len() as i32));
             v.extend(m.vs);
         }
         let tree = crate::rays::build(&v);
@@ -348,11 +358,11 @@ impl Renderer {
         let g = &self.g;
         unsafe {
             g.bind_vertex_array(Some(self.world.vao));
-            for &(p, a, n) in &self.ranges {
-                if a == 0 && !depth
-                    || a != 0
+            for &(p, radius, a, n) in &self.ranges {
+                if radius < 0. && !depth
+                    || radius >= 0.
                         && flat(view.eye).distance_squared(p)
-                            < if depth { 176. * 176. } else { 680. * 680. }
+                            < (if depth { 176. + radius } else { 920. + radius }).powi(2)
                 {
                     g.draw_arrays(gl::TRIANGLES, a, n);
                 }
@@ -665,7 +675,7 @@ pub struct Renderer {
     dynbuf: Buffer,
     fxbuf: Buffer,
     hud: Buffer,
-    ranges: Vec<(Vec2, i32, i32)>,
+    ranges: Vec<(Vec2, f32, i32, i32)>,
     prog: P,
     sky: P,
     depth: P,
@@ -688,6 +698,18 @@ fn sun_direction(phase: f32) -> Vec3 {
 #[cfg(test)]
 mod lighting_tests {
     use super::*;
+    #[test]
+    fn batch_bounds_include_the_entire_building_not_just_its_storage_cell() {
+        let mut mesh = Mesh::default();
+        mesh.block(vec3(500., 30., 0.), vec3(360., 60., 30.), 0xffffff);
+        let (center, radius) = batch_bounds(&mesh.vs);
+        assert!((center.x - 500.).abs() < 0.01 && radius > 180.);
+        assert!(
+            mesh.vs
+                .iter()
+                .all(|v| flat(Vec3::from(v.pos)).distance(center) <= radius + 0.001)
+        );
+    }
     #[test]
     fn sun_descends_through_golden_hour_and_below_the_horizon() {
         let day = sun_direction(0.);

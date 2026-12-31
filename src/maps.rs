@@ -1108,6 +1108,19 @@ pub fn weather((lat, lon): (f64, f64)) -> mpsc::Receiver<Option<Weather>> {
     rx
 }
 type RoadEdge = ((i32, i32), (i32, i32));
+fn footprint_key(points: &[Vec2]) -> Vec<(i32, i32)> {
+    let mut key: Vec<_> = points
+        .iter()
+        .filter(|p| p.is_finite())
+        .map(|p| {
+            let q = (*p * 2.).round().as_ivec2();
+            (q.x, q.y)
+        })
+        .collect();
+    key.sort_unstable();
+    key.dedup();
+    key
+}
 fn unique_road_paths(
     points: &[Vec2],
     seen: &mut std::collections::HashSet<RoadEdge>,
@@ -1166,6 +1179,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     let half = 880. / width;
     let mut ok = 0;
     let mut seen = std::collections::HashSet::new();
+    let mut seen_buildings = std::collections::HashSet::new();
     for x in (cx - half).floor() as i32..=(cx + half).floor() as i32 {
         for y in (cy - half).floor() as i32..=(cy + half).floor() as i32 {
             let origin = vec2(
@@ -1282,6 +1296,12 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                                     && a.length() < 730.
                                     && buildings.len() < 4900 =>
                             {
+                                // Tile buffers repeat complete footprints. Rendering
+                                // both copies with different random facades causes
+                                // depth fighting and whole-building flashes.
+                                if area(&pts) <= 1. || !seen_buildings.insert(footprint_key(&pts)) {
+                                    continue;
+                                }
                                 let h = l
                                     .get(f, "render_height")
                                     .map(|v| {
@@ -1707,6 +1727,15 @@ pub fn load(q: String, shift: Option<(Vec2, (f64, f64))>) -> Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_building_footprints_have_one_stable_identity() {
+        let a = vec![vec2(0., 0.), vec2(12., 0.), vec2(12., 9.), vec2(0., 9.)];
+        let mut b = a.clone();
+        b.reverse();
+        b.rotate_left(1);
+        b.push(b[0]);
+        assert_eq!(footprint_key(&a), footprint_key(&b));
+    }
     #[test]
     fn road_rules_accept_boolean_unsigned_and_signed_tile_properties() {
         assert!(tile_flag(&Value {

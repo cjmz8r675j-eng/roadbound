@@ -279,8 +279,8 @@ pub fn camera(
     let vp = Mat4::perspective_rh_gl(
         fov.to_radians(),
         aspect,
-        if mode == 0 { 0.24 } else { 0.062 },
-        4600.,
+        if mode == 1 || mode == 2 { 0.12 } else { 0.35 },
+        2800.,
     ) * Mat4::look_at_rh(eye, at, Vec3::Y);
     Frame {
         car: c,
