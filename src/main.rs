@@ -224,6 +224,19 @@ impl Game {
         })
         .save();
     }
+    fn wheel_section(&mut self, active: bool) {
+        if self.wheel_tab && !active {
+            self.rig.calibrating = false;
+            self.rig.listening = None;
+            self.rig.drag = None;
+            if !self.persist || self.rig.tune.save().is_none() {
+                self.toast("Wheel settings active for this drive only");
+            } else {
+                self.toast("Wheel settings saved");
+            }
+        }
+        self.wheel_tab = active;
+    }
     fn select_vehicle(&mut self, vehicle: Vehicle) {
         self.sim.vehicle = vehicle;
         self.save_garage();
@@ -262,11 +275,7 @@ impl Game {
         self.drag_speed = false;
         self.rig.drag = None;
         if self.wheel_tab && m != Menu::Pause {
-            if !self.persist || self.rig.tune.save().is_none() {
-                self.toast("Settings active for this drive only");
-            } else {
-                self.toast("Wheel settings saved    /    Release gas");
-            }
+            self.wheel_section(false);
         }
         self.menu = m;
         self.acc = 0.;
@@ -400,6 +409,14 @@ impl Game {
         }
     }
     fn key(&mut self, k: K) -> bool {
+        if self.menu == Menu::Pause
+            && self.wheel_tab
+            && k == K::Escape
+            && (self.rig.calibrating || self.rig.listening.is_some())
+        {
+            self.wheel_key(k);
+            return true;
+        }
         if !matches!(self.menu, Menu::Travel | Menu::Gps) && k == K::I {
             let enabled = !self.rig.tune.feedback_enabled;
             self.rig.set_feedback(enabled);
@@ -436,10 +453,10 @@ impl Game {
         }
         if k == K::J {
             if self.menu == Menu::Pause {
-                self.wheel_tab = !self.wheel_tab;
+                self.wheel_section(!self.wheel_tab);
             } else if self.menu == Menu::Drive {
                 self.set(Menu::Pause);
-                self.wheel_tab = true;
+                self.wheel_section(true);
             }
             return true;
         }
@@ -964,7 +981,7 @@ fn main() -> Result<(), String> {
                         game.pointer_logical(x, y, window.size(), window.drawable_size());
                     if let Some(wheel_tab) = ui::settings_tab_at(ui.w, ui.h, lx, ly, game.wheel_tab)
                     {
-                        game.wheel_tab = wheel_tab;
+                        game.wheel_section(wheel_tab);
                     } else if game.wheel_tab {
                         game.wheel_click(
                             lx - (ui.w - rig::SIZE.0) * 0.5,
