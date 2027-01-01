@@ -72,6 +72,35 @@ fn tile_flow(v: &Value) -> i8 {
         0
     }
 }
+fn building_kind(layer: &Layer, feature: &Feature) -> u8 {
+    let values = ["building", "subclass", "type", "kind", "class"]
+        .into_iter()
+        .filter_map(|key| layer.get(feature, key))
+        .map(|value| value.s.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    if values.iter().any(|v| {
+        matches!(
+            v.as_str(),
+            "house" | "detached" | "detached_house" | "bungalow" | "cabin" | "farmhouse"
+        )
+    }) {
+        1 // detached / single-family house
+    } else if values.iter().any(|v| {
+        matches!(
+            v.as_str(),
+            "residential"
+                | "apartments"
+                | "apartment"
+                | "dormitory"
+                | "terrace"
+                | "semidetached_house"
+        )
+    }) {
+        2 // multi-unit residential building
+    } else {
+        0
+    }
+}
 impl Layer {
     fn get<'a>(&'a self, f: &Feature, k: &str) -> Option<&'a Value> {
         f.tags.chunks_exact(2).find_map(|t| {
@@ -446,14 +475,24 @@ fn inside_poly(point: Vec2, ps: &[Vec2], holes: &[usize]) -> bool {
     }
     true
 }
-fn building(w: &mut World, ps: &[Vec2], h: f32, base: f32, c: u32, rng: &mut Rng) {
+fn building(w: &mut World, ps: &[Vec2], h: f32, base: f32, c: u32, tagged_kind: u8, rng: &mut Rng) {
     let n = ps.len();
     let p = ps.iter().copied().sum::<Vec2>() / n as f32;
     let signed = area(ps);
     let sgn = if signed >= 0. { 1. } else { -1. };
-    // Small rectangular low-rise footprints get actual residential geometry,
-    // not a scaled commercial facade with ground-floor shop windows.
-    if (3.8..=10.5).contains(&h) && (25. ..=250.).contains(&(signed.abs() * 0.5)) {
+    // Prefer explicit map classification; use height and footprint only when
+    // upstream tiles don't distinguish a house from residential apartments.
+    let area_m2 = signed.abs() * 0.5;
+    let residential_kind = if tagged_kind != 0 {
+        tagged_kind
+    } else if area_m2 <= 250. && h <= 11.5 {
+        1
+    } else if area_m2 <= 1100. && h <= 24. {
+        2
+    } else {
+        0
+    };
+    if residential_kind != 0 && (3.8..=24.).contains(&h) && (25. ..=1100.).contains(&area_m2) {
         let edge = ps
             .iter()
             .zip(ps.iter().cycle().skip(1))
@@ -471,13 +510,19 @@ fn building(w: &mut World, ps: &[Vec2], h: f32, base: f32, c: u32, rng: &mut Rng
             hi = hi.max(q);
         }
         let span = hi - lo;
-        if span.min_element() > 4. && signed.abs() * 0.5 / (span.x * span.y) > 0.92 {
+        if span.min_element() > 4. && area_m2 / (span.x * span.y) > 0.92 {
             let middle = (lo + hi) * 0.5;
             let center = edge * middle.x + side * middle.y;
             let pose = Mat4::from_translation(xyz(center, base + 0.4))
                 * Mat4::from_rotation_y(-edge.y.atan2(edge.x));
             let roof = rng.pick(&[0x69534a, 0x555b60, 0x7c4e39, 0x5b6156]);
-            crate::houses::draw(w.mesh(center), pose, vec3(span.x, h, span.y), c, roof);
+            let mesh = w.mesh(center);
+            let size = vec3(span.x, h, span.y);
+            if residential_kind == 1 {
+                crate::houses::draw(mesh, pose, size, c, roof);
+            } else {
+                crate::houses::draw_residential(mesh, pose, size, c, roof);
+            }
             return;
         }
     }
@@ -1200,7 +1245,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     let width = 40075016.69 * lat.to_radians().cos() / COUNT;
     let mut rng = Rng(881);
     let url = source()?;
-    let mut buildings: Vec<(Vec<Vec2>, f32, u32)> = vec![];
+    let mut buildings: Vec<(Vec<Vec2>, f32, u32, u8)> = vec![];
     let mut water: Vec<(Vec<Vec2>, Vec<usize>)> = vec![];
     let mut beaches: Vec<Vec<Vec2>> = vec![];
     let mut names = Vec::<StreetName>::new();
@@ -1362,6 +1407,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                                         rng.range(5., 15.)
                                     },
                                     colour,
+                                    building_kind(l, f),
                                 ));
                             }
                             "landuse" | "landcover" | "park"
@@ -1650,7 +1696,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     for ((ps, holes), y) in water.iter().zip(&water_ys) {
         flat_fill(m, ps, holes, |_| *y, 0x438fa6);
     }
-    for (ps, h, colour) in buildings {
+    for (ps, h, colour, kind) in buildings {
         let p = ps.iter().copied().sum::<Vec2>() / ps.len() as f32;
         if p.distance(w.start) < 9. || p.distance(ps[0]) > 140. {
             continue;
@@ -1661,7 +1707,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
             .map(|&q| w.ground(q))
             .fold(f32::INFINITY, f32::min)
             - 0.4;
-        building(&mut w, &ps, h, base, colour, &mut rng);
+        building(&mut w, &ps, h, base, colour, kind, &mut rng);
     }
     for _ in 0..1600 {
         let p = vec2(rng.range(-780., 780.), rng.range(-780., 780.));
@@ -1758,10 +1804,36 @@ pub fn load(q: String, shift: Option<(Vec2, (f64, f64))>) -> Job {
 mod tests {
     use super::*;
     #[test]
+    fn building_tags_separate_detached_homes_from_apartments() {
+        let layer = Layer {
+            name: "building".into(),
+            features: vec![],
+            keys: vec!["building".into()],
+            values: vec![Value {
+                s: "house".into(),
+                ..Default::default()
+            }],
+            extent: 4096,
+        };
+        let feature = Feature {
+            tags: vec![0, 0],
+            ..Default::default()
+        };
+        assert_eq!(building_kind(&layer, &feature), 1);
+        let apartments = Layer {
+            values: vec![Value {
+                s: "apartments".into(),
+                ..Default::default()
+            }],
+            ..layer
+        };
+        assert_eq!(building_kind(&apartments, &feature), 2);
+    }
+    #[test]
     fn small_rectangular_city_homes_use_residential_geometry() {
         let mut w = World::new("Homes", true);
         let ring = [vec2(0., 0.), vec2(10., 0.), vec2(10., 8.), vec2(0., 8.)];
-        building(&mut w, &ring, 7.5, 0., 0xc8bba1, &mut Rng(42));
+        building(&mut w, &ring, 7.5, 0., 0xc8bba1, 1, &mut Rng(42));
         let vertices: Vec<_> = w.meshes.values().flat_map(|m| &m.vs).collect();
         assert!(vertices.iter().any(|v| v.kind == HOUSE));
         assert!(vertices.iter().any(|v| v.kind == GLASS));

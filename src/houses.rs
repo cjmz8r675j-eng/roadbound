@@ -124,6 +124,76 @@ pub fn draw(m: &mut Mesh, pose: Mat4, size: Vec3, wall: u32, roof: u32) {
     m.kind = 0.;
     m.model = Mat4::IDENTITY;
 }
+/// Low- and mid-rise apartments use repeated floor plates, deeper openings,
+/// balconies and a flat parapet instead of detached-home details.
+pub fn draw_residential(m: &mut Mesh, pose: Mat4, size: Vec3, wall: u32, roof: u32) {
+    let root = pose * Mat4::from_scale(vec3(size.x / 9., 1., size.z / 7.));
+    let floors = ((size.y / 3.0).round() as usize).clamp(2, 7);
+    let floor_h = size.y / floors as f32;
+    m.model = root;
+    m.kind = HOUSE;
+    m.block(vec3(0., size.y * 0.5, 0.), vec3(9., size.y, 7.), wall);
+    m.kind = STONE;
+    m.block(vec3(0., 0.12, 0.), vec3(9.25, 0.24, 7.25), 0x928e84);
+    for floor in 0..floors {
+        let y = floor_h * (floor as f32 + 0.55);
+        for side in [-1., 1.] {
+            for x in [-3.1, -1.05, 1.05, 3.1] {
+                m.model = root
+                    * Mat4::from_translation(vec3(x, y, side * 3.53))
+                    * Mat4::from_rotation_y(if side < 0. { std::f32::consts::PI } else { 0. });
+                window(m);
+            }
+            if floor > 0 && size.x >= 8. {
+                for x in [-2.1, 2.1] {
+                    m.model =
+                        root * Mat4::from_translation(vec3(x, y - floor_h * 0.37, side * 4.0));
+                    m.kind = STONE;
+                    m.block(vec3(0., 0., 0.), vec3(1.65, 0.12, 1.0), 0xb8b2a4);
+                    m.kind = METAL;
+                    for rail in [-0.42, 0.42] {
+                        m.beam(
+                            vec3(-0.78, 0.46, rail),
+                            vec3(0.78, 0.46, rail),
+                            0.045,
+                            0.045,
+                            0x5d625f,
+                        );
+                        for post in [-0.72, 0., 0.72] {
+                            m.block(vec3(post, 0.22, rail), vec3(0.035, 0.45, 0.035), 0x626864);
+                        }
+                    }
+                }
+            }
+            for z in [-1.8, 1.8] {
+                m.model = root
+                    * Mat4::from_translation(vec3(side * 4.53, y, z))
+                    * Mat4::from_rotation_y(side * std::f32::consts::FRAC_PI_2);
+                window(m);
+            }
+        }
+        if floor > 0 {
+            m.model = root;
+            m.kind = STONE;
+            m.block(
+                vec3(0., floor as f32 * floor_h, 0.),
+                vec3(9.12, 0.10, 7.12),
+                0xbab5a9,
+            );
+        }
+    }
+    m.model = root;
+    m.kind = ROOF;
+    m.block(vec3(0., size.y + 0.12, 0.), vec3(9.35, 0.24, 7.35), roof);
+    m.kind = METAL;
+    m.block(
+        vec3(0., size.y + 0.27, 0.),
+        vec3(9.05, 0.08, 7.05),
+        0x666a6b,
+    );
+    m.kind = 0.;
+    m.model = Mat4::IDENTITY;
+}
 fn window(m: &mut Mesh) {
     m.kind = WOOD;
     m.block(Vec3::ZERO, vec3(1.63, 1.70, 0.12), 0x514b43);
@@ -158,5 +228,21 @@ mod tests {
         }
         assert!(m.vs.iter().all(|v| v.pos.iter().all(|p| p.is_finite())));
         assert!(m.vs.iter().any(|v| v.pos[1] > 7.5));
+    }
+
+    #[test]
+    fn apartment_blocks_have_multiple_floors_balconies_and_flat_roof() {
+        let mut m = Mesh::default();
+        draw_residential(
+            &mut m,
+            Mat4::IDENTITY,
+            vec3(14., 15., 10.),
+            0xcbbf9f,
+            0x665447,
+        );
+        assert!(m.vs.iter().any(|v| v.kind == METAL));
+        assert!(m.vs.iter().any(|v| v.kind == GLASS));
+        assert!(m.vs.iter().all(|v| v.pos.iter().all(|p| p.is_finite())));
+        assert!(m.vs.iter().map(|v| v.pos[1]).fold(0., f32::max) > 14.);
     }
 }
