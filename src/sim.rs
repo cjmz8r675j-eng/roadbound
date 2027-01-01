@@ -597,6 +597,9 @@ pub struct Sim {
     pub top_speed: f32,
 }
 pub const TOP_SPEED: f32 = 1000. / 3.6;
+fn gear_speed_limit(top_speed: f32, gear: usize, gear_count: usize) -> f32 {
+    top_speed * gear.clamp(1, gear_count) as f32 / gear_count as f32
+}
 impl Sim {
     pub fn ped_remainder(&self) -> f32 {
         self.ped_acc
@@ -905,9 +908,10 @@ impl Sim {
         c.shift = (c.shift - DT).max(0.);
         if !c.manual && !c.rev && engagement > 0.9 && c.shift <= 0. && c.burnout < 0.3 {
             let gear = c.gear_index;
-            if gear < 5 && c.rpm() > 4720. + throttle * 2180. {
+            let per_gear = self.top_speed / 6.;
+            if gear < 5 && v >= per_gear * (gear + 1) as f32 {
                 c.gear_index += 1;
-            } else if gear > 0 && c.rpm() < 2350. + throttle * 440. {
+            } else if gear > 0 && v < per_gear * gear as f32 * 0.78 {
                 c.gear_index -= 1;
             }
             if gear != c.gear_index {
@@ -1013,9 +1017,13 @@ impl Sim {
         c.speed += (torque - slope) * DT;
         c.speed = c.speed.signum()
             * (c.speed.abs() - (rolling + brake + damage_drag + shift_drag) * DT).max(0.);
-        c.speed = c
-            .speed
-            .clamp(-11., self.top_speed.clamp(60. / 3.6, TOP_SPEED));
+        let gear_count = if c.manual && c.five_speed { 5. } else { 6. };
+        let gear_limit = if c.neutral || c.rev {
+            self.top_speed
+        } else {
+            gear_speed_limit(self.top_speed, c.gear(), gear_count as usize)
+        };
+        c.speed = c.speed.clamp(-11., gear_limit.clamp(60. / 3.6, TOP_SPEED));
         // Steering response uses the lateral grip left after longitudinal use.
         let demand = c.speed * curvature;
         let limit = (lateral / v.max(1.)).min(1.91 * self.grip_scale.max(1.).sqrt());
@@ -1269,6 +1277,18 @@ mod tests {
         assert!(sim.car.speed <= sim.top_speed + 0.001);
     }
     #[test]
+    fn selected_top_speed_is_split_evenly_across_each_gearbox() {
+        let max = 240.;
+        let six = (1..=6)
+            .map(|gear| gear_speed_limit(max, gear, 6))
+            .collect::<Vec<_>>();
+        let five = (1..=5)
+            .map(|gear| gear_speed_limit(max, gear, 5))
+            .collect::<Vec<_>>();
+        assert_eq!(six, vec![40., 80., 120., 160., 200., 240.]);
+        assert_eq!(five, vec![48., 96., 144., 192., 240.]);
+    }
+    #[test]
     fn freeway_is_empty_of_npc_cars_and_pedestrians() {
         let mut w = World::new("Freeway", true);
         w.road_with_rules(
@@ -1344,6 +1364,7 @@ mod tests {
         let w = straight();
         let mut sim = Sim::new(&w);
         sim.grip_scale = crate::garage::MAX_GRIP;
+        sim.car.gear_index = 5;
         sim.car.speed = TOP_SPEED - 0.1;
         for _ in 0..30 {
             sim.step(
@@ -1877,7 +1898,6 @@ mod tests {
                     false,
                 );
             }
-            assert!(sim.car.gear() >= 3);
             assert!(sim.car.speed > 28.);
             sim.car.speed = 28.;
             let start = sim.car.distance;

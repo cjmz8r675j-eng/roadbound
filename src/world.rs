@@ -10,6 +10,8 @@ pub struct Segment {
     pub road: usize,
     pub start: f32,
     pub len: f32,
+    pub h_a: f32,
+    pub h_b: f32,
 }
 impl Segment {
     pub fn dir(self) -> Vec2 {
@@ -40,6 +42,7 @@ pub struct World {
     pub walk_paths: Vec<Vec<Vec2>>,
     pub solids: Vec<(Vec2, f32)>,
     walls: HashMap<(i32, i32), Vec<(Vec2, Vec2, Vec2)>>,
+    road_cells: HashMap<(i32, i32), Vec<usize>>,
     pub center: Option<(f64, f64)>,
     // Real-world terrain elevation grid (row-major, +y south), when loaded.
     pub elev: Option<Vec<f32>>,
@@ -89,6 +92,7 @@ impl World {
             route_len: 0.,
             solids: vec![],
             walls: HashMap::new(),
+            road_cells: HashMap::new(),
             start: Vec2::ZERO,
             walk_paths: vec![],
             center: None,
@@ -99,14 +103,32 @@ impl World {
         }
     }
     pub fn ground(&self, p: Vec2) -> f32 {
-        if self.city {
+        let terrain = if self.city {
             match &self.elev {
                 Some(g) => sample_grid(g, self.elev_n.max(2), self.elev_step, p),
                 None => 0.,
             }
         } else {
             island(p)
+        };
+        let Some(indices) = self.road_cells.get(&wall_cell(p)) else {
+            return terrain;
+        };
+        let mut nearest = None;
+        for &index in indices {
+            let Some(segment) = self.seg.get(index) else {
+                continue;
+            };
+            let q = segment.closest(p);
+            let distance = q.distance(p);
+            if distance <= segment.width * 0.5 + 0.2
+                && nearest.is_none_or(|(best, _): (f32, f32)| distance < best)
+            {
+                let t = ((p - segment.a).dot(segment.dir()) / segment.len).clamp(0., 1.);
+                nearest = Some((distance, segment.h_a + (segment.h_b - segment.h_a) * t));
+            }
         }
+        nearest.map_or(terrain, |(_, height)| height)
     }
     pub fn surface(&self, p: Vec2) -> Vec3 {
         xyz(p, self.ground(p) + 0.115)
@@ -282,6 +304,16 @@ impl World {
             if len < 0.05 {
                 continue;
             }
+            let base_ground = |p: Vec2| {
+                if city {
+                    match &elev_data {
+                        Some(g) => sample_grid(g, elev_n.max(2), elev_step, p),
+                        None => 0.,
+                    }
+                } else {
+                    island(p)
+                }
+            };
             let seg = Segment {
                 a,
                 b,
@@ -289,11 +321,22 @@ impl World {
                 road: id,
                 start: length,
                 len,
+                h_a: base_ground(a),
+                h_b: base_ground(b),
             };
+            let seg_index = self.seg.len();
             self.seg.push(seg);
+            let pad = Vec2::splat(width * 0.5 + 0.2);
+            let lo = wall_cell(a.min(b) - pad);
+            let hi = wall_cell(a.max(b) + pad);
+            for y in lo.1..=hi.1 {
+                for x in lo.0..=hi.0 {
+                    self.road_cells.entry((x, y)).or_default().push(seg_index);
+                }
+            }
             length += len;
             let (na, nb) = (offset(i - 1), offset(i));
-            let (pa, pb) = (self.surface(a), self.surface(b));
+            let (pa, pb) = (xyz(a, seg.h_a + 0.115), xyz(b, seg.h_b + 0.115));
             let m = self.mesh(a);
             m.model = Mat4::IDENTITY;
             let mut band = |l: f32, r: f32, h: f32, c: u32, k: f32| {
@@ -495,6 +538,18 @@ mod road_appearance_tests {
             .filter(|vertex| vertex.kind == STRIPE)
             .count();
         assert!(stripes > local_stripes, "{stripes} vs {local_stripes}");
+    }
+
+    #[test]
+    fn car_ground_uses_the_road_deck_after_terrain_benching() {
+        let mut world = World::new("Deck", true);
+        world.elev_n = 9;
+        world.elev_step = 25.;
+        world.elev = Some(vec![2.; 81]);
+        world.road("Road", &[vec2(-80., 0.), vec2(80., 0.)], 12., true);
+        world.elev = Some(vec![20.; 81]);
+        assert!((world.ground(Vec2::ZERO) - 2.).abs() < 0.01);
+        assert!((world.ground(vec2(0., 20.)) - 20.).abs() < 0.01);
     }
 }
 fn wall_cell(p: Vec2) -> (i32, i32) {
