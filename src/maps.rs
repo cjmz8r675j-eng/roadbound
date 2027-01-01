@@ -344,6 +344,73 @@ fn flat_fill(m: &mut Mesh, ps: &[Vec2], holes: &[usize], y: impl Fn(Vec2) -> f32
         }
     }
 }
+fn parking_lot(w: &mut World, ring: &[Vec2]) {
+    if ring.len() < 4 || area(ring).abs() < 50. {
+        return;
+    }
+    let center = ring.iter().copied().sum::<Vec2>() / ring.len() as f32;
+    let heights: Vec<_> = ring.iter().map(|&p| w.ground(p) + 0.15).collect();
+    let axis = ring
+        .iter()
+        .zip(ring.iter().cycle().skip(1))
+        .take(ring.len())
+        .map(|(a, b)| *b - *a)
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+        .unwrap_or(Vec2::X)
+        .normalize_or(Vec2::X);
+    let side = right(axis);
+    let mut lo = Vec2::splat(f32::MAX);
+    let mut hi = Vec2::splat(-f32::MAX);
+    for &p in ring {
+        let q = vec2(p.dot(axis), p.dot(side));
+        lo = lo.min(q);
+        hi = hi.max(q);
+    }
+    let span = hi - lo;
+    let mut lines = vec![];
+    if span.x >= 12. && span.y >= 10. {
+        let aisle = (lo.y + hi.y) * 0.5;
+        let step = 2.65;
+        let mut x = lo.x + step;
+        while x < hi.x - step {
+            for (a, b) in [(lo.y + 0.35, aisle - 2.6), (aisle + 2.6, hi.y - 0.35)] {
+                let pa = axis * x + side * a;
+                let pb = axis * x + side * b;
+                if inside(pa, ring) && inside(pb, ring) && inside((pa + pb) * 0.5, ring) {
+                    lines.push((pa, pb));
+                }
+            }
+            x += step;
+        }
+    }
+    let line_mesh: Vec<_> = lines
+        .into_iter()
+        .map(|(a, b)| (xyz(a, w.ground(a) + 0.18), xyz(b, w.ground(b) + 0.18)))
+        .collect();
+    let mesh = w.mesh(center);
+    mesh.model = Mat4::IDENTITY;
+    mesh.kind = ASPHALT;
+    flat_fill(
+        mesh,
+        ring,
+        &[],
+        |p| {
+            let i = ring
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
+                .map_or(0, |(i, _)| i);
+            heights[i]
+        },
+        0x343a40,
+    );
+    mesh.kind = STRIPE;
+    for (a, b) in line_mesh {
+        let normal = xyz(right(flat(b) - flat(a)) * 0.045, 0.);
+        mesh.quad(a - normal, a + normal, b + normal, b - normal, 0xe3e2d9);
+    }
+    mesh.kind = 0.;
+}
 /// Sutherland-Hodgman clip of a polygon ring to the elevation grid square,
 /// so regional land-use polygons can't stretch clamped edge heights across
 /// the city as giant sheets.
@@ -1246,6 +1313,7 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     let mut rng = Rng(881);
     let url = source()?;
     let mut buildings: Vec<(Vec<Vec2>, f32, u32, u8)> = vec![];
+    let mut parkings: Vec<Vec<Vec2>> = vec![];
     let mut water: Vec<(Vec<Vec2>, Vec<usize>)> = vec![];
     let mut beaches: Vec<Vec<Vec2>> = vec![];
     let mut names = Vec::<StreetName>::new();
@@ -1413,6 +1481,11 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
                             "landuse" | "landcover" | "park"
                                 if pts.len() > 2 && lands.len() < 900 =>
                             {
+                                let is_parking = class == "parking"
+                                    || l.get(f, "amenity").is_some_and(|v| v.s == "parking");
+                                if is_parking && pts.len() >= 4 && parkings.len() < 500 {
+                                    parkings.push(pts.clone());
+                                }
                                 let (colour, off) = landuse_style(&l.name, class);
                                 let ring = clip_ring(&pts);
                                 if class == "beach" && ring.len() >= 3 && area(&ring) > 0. {
@@ -1696,6 +1769,9 @@ pub fn city(q: &str, at: Option<(f64, f64)>) -> Res<World> {
     for ((ps, holes), y) in water.iter().zip(&water_ys) {
         flat_fill(m, ps, holes, |_| *y, 0x438fa6);
     }
+    for ring in parkings {
+        parking_lot(&mut w, &ring);
+    }
     for (ps, h, colour, kind) in buildings {
         let p = ps.iter().copied().sum::<Vec2>() / ps.len() as f32;
         if p.distance(w.start) < 9. || p.distance(ps[0]) > 140. {
@@ -1828,6 +1904,21 @@ mod tests {
             ..layer
         };
         assert_eq!(building_kind(&apartments, &feature), 2);
+    }
+    #[test]
+    fn mapped_parking_lots_get_draped_pavement_and_bay_lines() {
+        let mut world = World::new("Parking", true);
+        let ring = [
+            vec2(-24., -12.),
+            vec2(24., -12.),
+            vec2(24., 12.),
+            vec2(-24., 12.),
+        ];
+        parking_lot(&mut world, &ring);
+        let vertices: Vec<_> = world.meshes.values().flat_map(|m| &m.vs).collect();
+        assert!(vertices.iter().any(|v| v.kind == ASPHALT));
+        assert!(vertices.iter().any(|v| v.kind == STRIPE));
+        assert!(vertices.iter().all(|v| v.pos.iter().all(|p| p.is_finite())));
     }
     #[test]
     fn small_rectangular_city_homes_use_residential_geometry() {

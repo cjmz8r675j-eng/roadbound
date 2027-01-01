@@ -166,8 +166,10 @@ impl Frame {
         sim.particles.draw(m, fx, self.view.eye, self.car.pos);
         for &t in &sim.traffic {
             let d = t.pos.distance(self.car.pos);
-            if d < 295. {
-                crate::vehicle::draw_traffic(m, t.pose(w), t);
+            if d < 430. {
+                let fade = ((d - 210.) / 220.).clamp(0., 1.);
+                let fade = fade * fade * (3. - 2. * fade);
+                crate::vehicle::draw_traffic(m, t.pose(w), t, fade);
             }
         }
         for p in &sim.peds {
@@ -922,15 +924,15 @@ fn interior(
     m.kind = METAL;
     m.block(
         vec3(cx, cy, cz - 0.014),
-        vec3(0.386, 0.104, 0.006),
-        0x3b444c,
+        vec3(0.482, 0.138, 0.006),
+        0x525e68,
     );
     m.kind = DARK;
-    m.block(vec3(cx, cy, cz), vec3(0.418, 0.124, 0.020), 0x090c11);
+    m.block(vec3(cx, cy, cz), vec3(0.522, 0.158, 0.020), 0x05090e);
     m.block(
         vec3(cx, cy, cz + 0.0115),
-        vec3(0.398, 0.106, 0.003),
-        0x070d13,
+        vec3(0.496, 0.137, 0.003),
+        0x07131b,
     );
     let face = cz + 0.0138;
     m.kind = LIGHT;
@@ -945,11 +947,11 @@ fn interior(
         m,
         gear,
         vec3(cx - 0.170, cy + 0.019, face),
-        0.010,
-        0.022,
-        0.0036,
-        0xeaf6fd,
-        0x14232d,
+        0.012,
+        0.027,
+        0.0042,
+        0xffffff,
+        0x1a3443,
     );
     for k in 0..4 {
         let on = k == 3 && !c.rev && !c.neutral || k == 0 && c.rev;
@@ -971,18 +973,25 @@ fn interior(
     };
     for i in 0..digits {
         let d = (speed / [1, 10, 100, 1000][i]) % 10;
-        let x = cx + 0.025 - i as f32 * if digits == 4 { 0.030 } else { 0.040 };
+        let x = cx + 0.040 - i as f32 * if digits == 4 { 0.037 } else { 0.046 };
         seg7(
             m,
             DIGITS[d],
             vec3(x, cy + 0.004, face),
-            0.0115,
-            0.025,
-            0.0040,
-            0xeaf6fd,
-            0x14232d,
+            0.014,
+            0.031,
+            0.0046,
+            0xffffff,
+            0x1a3443,
         );
     }
+    tiny_label(
+        m,
+        vec3(cx + 0.122, cy + 0.050, face),
+        "KMH",
+        0.0018,
+        0x78cfff,
+    );
     // Range bar (top) and live power meter (bottom).
     let (bx0, bx1) = (cx + 0.062, cx + 0.150);
     let by = cy + 0.032;

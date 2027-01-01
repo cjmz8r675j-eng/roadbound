@@ -527,7 +527,7 @@ pub fn hood(m: &mut Mesh, kind: Vehicle, paint: u32) {
     crate::coupe::hood(m, paint);
 }
 
-pub fn draw_traffic(m: &mut Mesh, pose: Mat4, car: SimCar) {
+pub fn draw_traffic(m: &mut Mesh, pose: Mat4, car: SimCar, distance_fade: f32) {
     let first = m.vs.len();
     let Some(s) = spec(car.body_style) else {
         return;
@@ -567,6 +567,13 @@ pub fn draw_traffic(m: &mut Mesh, pose: Mat4, car: SimCar) {
                 }
             }
         }
+    }
+    // Fade distant traffic into the scene's aerial perspective before the
+    // renderer's final visibility cutoff, preventing visible spawn/pop edges.
+    let fog = col(0x929995);
+    for vertex in &mut m.vs[first..] {
+        let color = Vec3::from_array(vertex.color);
+        vertex.color = color.lerp(fog, distance_fade.clamp(0., 1.)).to_array();
     }
     m.model = Mat4::IDENTITY;
     m.kind = 0.;
@@ -680,7 +687,7 @@ mod tests {
             let mut car = SimCar::default();
             car.body_style = body_style;
             car.paint = 0xffc52b;
-            draw_traffic(&mut mesh, Mat4::IDENTITY, car);
+            draw_traffic(&mut mesh, Mat4::IDENTITY, car, 0.);
             assert!(!mesh.vs.is_empty());
             assert!(mesh.vs.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
             counts.push(mesh.vs.len());
@@ -691,8 +698,22 @@ mod tests {
         car.body_style = Vehicle::Sedan;
         car.taxi = true;
         car.paint = 0xffc52b;
-        draw_traffic(&mut taxi, Mat4::IDENTITY, car);
+        draw_traffic(&mut taxi, Mat4::IDENTITY, car, 0.);
         assert!(taxi.vs.len() > counts[1]);
+    }
+    #[test]
+    fn distant_traffic_colors_fade_toward_aerial_perspective() {
+        let mut car = SimCar::default();
+        car.body_style = Vehicle::Coupe;
+        car.paint = 0xd62238;
+        let mut near = Mesh::default();
+        let mut far = Mesh::default();
+        draw_traffic(&mut near, Mat4::IDENTITY, car, 0.);
+        draw_traffic(&mut far, Mat4::IDENTITY, car, 1.);
+        assert_eq!(near.vs.len(), far.vs.len());
+        assert!(near.vs.iter().zip(&far.vs).any(|(a, b)| a.color != b.color));
+        let fog = col(0x929995).to_array();
+        assert!(far.vs.iter().all(|v| v.color == fog));
     }
     #[test]
     fn every_body_builds_finite_distinct_geometry() {
