@@ -345,7 +345,33 @@ impl World {
                 for t in [hw - 0.33, -hw + 0.33] {
                     band(t - 0.075, t + 0.075, 0.014, 0xfff8dd, STRIPE)
                 }
-                if !city {
+                if freeway {
+                    // Multi-lane freeway: solid white shoulder lines plus
+                    // evenly spaced dashed lane separators, all aligned to
+                    // the road's accumulated distance so joints stay seamless.
+                    for t in [-hw + 0.55, hw - 0.55] {
+                        band(t - 0.045, t + 0.045, 0.018, 0xf4f1df, STRIPE);
+                    }
+                    let axis = seg.dir();
+                    let normal = right(axis);
+                    let mut at = 8. - seg.start.rem_euclid(8.);
+                    while at < len {
+                        let a = pa.lerp(pb, at / len) + Vec3::Y * 0.02;
+                        let b = pa.lerp(pb, ((at + 3.2) / len).min(1.)) + Vec3::Y * 0.02;
+                        for t in [-width / 6., width / 6.] {
+                            let offset = xyz(normal * t, 0.);
+                            m.kind = STRIPE;
+                            m.quad(
+                                a + offset - xyz(normal * 0.055, 0.),
+                                a + offset + xyz(normal * 0.055, 0.),
+                                b + offset + xyz(normal * 0.055, 0.),
+                                b + offset - xyz(normal * 0.055, 0.),
+                                0xf4f1df,
+                            );
+                        }
+                        at += 8.;
+                    }
+                } else if !city {
                     for t in [-0.135, 0.135] {
                         band(t - 0.061, t + 0.061, 0.015, 0xffc14e, STRIPE)
                     }
@@ -443,6 +469,33 @@ pub fn clean_polyline(points: &[Vec2]) -> Vec<Vec2> {
         out.push(p);
     }
     out
+}
+
+#[cfg(test)]
+mod road_appearance_tests {
+    use super::*;
+
+    #[test]
+    fn freeways_render_extra_white_lane_and_shoulder_markings() {
+        let points = [vec2(-80., 0.), vec2(80., 0.)];
+        let mut freeway = World::new("Freeway", true);
+        freeway.road_with_rules("Motorway", &points, 13., true, 1, true);
+        let stripes = freeway
+            .meshes
+            .values()
+            .flat_map(|mesh| &mesh.vs)
+            .filter(|vertex| vertex.kind == STRIPE)
+            .count();
+        let mut local = World::new("Local", true);
+        local.road_with_rules("Street", &points, 8., true, 0, false);
+        let local_stripes = local
+            .meshes
+            .values()
+            .flat_map(|mesh| &mesh.vs)
+            .filter(|vertex| vertex.kind == STRIPE)
+            .count();
+        assert!(stripes > local_stripes, "{stripes} vs {local_stripes}");
+    }
 }
 fn wall_cell(p: Vec2) -> (i32, i32) {
     let cell = (p / 24.).floor().as_ivec2();
