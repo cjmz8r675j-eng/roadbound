@@ -95,6 +95,8 @@ struct Game {
     accel_time: f32,
     drag_slider: bool,
     drag_grip: bool,
+    drag_speed: bool,
+    top_speed_kmh: f32,
     persist: bool,
     notice: String,
     until: Instant,
@@ -121,6 +123,7 @@ impl Game {
         let mut sim = Sim::new(&w);
         sim.grip_scale = garage.grip;
         sim.vehicle = garage.vehicle;
+        sim.top_speed = garage.top_speed_kmh / 3.6;
         let now = Instant::now();
         Self {
             w,
@@ -143,8 +146,10 @@ impl Game {
             accel_time: 4.0,
             drag_slider: false,
             drag_grip: false,
+            drag_speed: false,
+            top_speed_kmh: garage.top_speed_kmh,
             persist: true,
-            notice: "C  Camera     G  Wheel setup     T  Time trial     M  Travel".into(),
+            notice: "G  Settings     C  Camera     O  Autopilot     M  Travel".into(),
             until: now + Duration::from_secs(7),
             search: String::new(),
             err: "",
@@ -192,6 +197,20 @@ impl Game {
         let t = ((self.accel_time.clamp(0.1, 100.) * 10.).log10() / 3.).clamp(0., 1.);
         self.set_accel(t + delta);
     }
+    fn set_speed(&mut self, t: f32) {
+        self.top_speed_kmh = 60. * (1000f32 / 60.).powf(t.clamp(0., 1.));
+        self.sim.top_speed = self.top_speed_kmh / 3.6;
+    }
+    fn speed_pointer(&mut self, lx: f32, ly: f32, dragging: bool, lw: f32, lh: f32) -> bool {
+        let (gx, gy, gw, gh) = ui::speed_slider_geom(lw, lh);
+        let hit = lx >= gx - 12. && lx <= gx + gw + 12. && ly >= gy - 8. && ly <= gy + gh + 8.;
+        if dragging || hit {
+            self.set_speed((lx - gx) / gw);
+            true
+        } else {
+            false
+        }
+    }
     fn save_garage(&self) {
         if !self.persist {
             return;
@@ -200,6 +219,7 @@ impl Game {
             vehicle: self.sim.vehicle,
             grip: self.sim.grip_scale,
             color: self.color,
+            top_speed_kmh: self.top_speed_kmh,
         })
         .save();
     }
@@ -238,6 +258,7 @@ impl Game {
         self.engine_preview = None;
         self.drag_slider = false;
         self.drag_grip = false;
+        self.drag_speed = false;
         self.rig.drag = None;
         if self.menu == Menu::Wheel && m != Menu::Wheel {
             if !self.persist || self.rig.tune.save().is_none() {
@@ -404,6 +425,14 @@ impl Game {
             });
             return true;
         }
+        if k == K::G {
+            self.set(if self.menu == Menu::Pause {
+                Menu::Drive
+            } else {
+                Menu::Pause
+            });
+            return true;
+        }
         if matches!(self.menu, Menu::Gps | Menu::Travel) {
             // While typing a destination, printable keys belong to the text
             // field. Only Backspace, Return (Navigate) and Tab act on the menu,
@@ -436,7 +465,7 @@ impl Game {
             } else {
                 Menu::Drive
             }),
-            K::G | K::F2 => self.set(Menu::Wheel),
+            K::F2 => self.set(Menu::Wheel),
             K::Z => {
                 if self.wheel.zero() {
                     self.toast("G29 centered");
@@ -699,6 +728,7 @@ impl Game {
                         self.sim = Sim::new(&w);
                         self.sim.vehicle = vehicle;
                         self.sim.grip_scale = grip;
+                        self.sim.top_speed = self.top_speed_kmh / 3.6;
                         self.sim.accel_time = self.accel_time;
                         self.rig.paddle_gate = Gate::Neutral;
                         self.route_job = None;
@@ -953,6 +983,23 @@ fn main() -> Result<(), String> {
                     x,
                     y,
                     ..
+                } if game.menu == Menu::Gps => {
+                    let (lx, ly) =
+                        game.pointer_logical(x, y, window.size(), window.drawable_size());
+                    if ui::stop_navigation_at(ui.w, ui.h, lx, ly) {
+                        game.route_job = None;
+                        game.route = None;
+                        game.guidance = None;
+                        game.route_line.clear();
+                        game.set(Menu::Drive);
+                        game.toast("Navigation stopped");
+                    }
+                }
+                Event::MouseButtonDown {
+                    mouse_btn: MouseButton::Left,
+                    x,
+                    y,
+                    ..
                 } if game.menu == Menu::Pause => {
                     let (lx, ly) =
                         game.pointer_logical(x, y, window.size(), window.drawable_size());
@@ -962,19 +1009,22 @@ fn main() -> Result<(), String> {
                         game.select_vehicle(game.sim.vehicle.next(step));
                     } else {
                         game.drag_grip = game.grip_pointer(lx, ly, false, ui.w, ui.h);
-                        game.drag_slider =
-                            game.drag_grip || game.slider_pointer(lx, ly, false, ui.w, ui.h);
+                        game.drag_speed = game.speed_pointer(lx, ly, false, ui.w, ui.h);
+                        game.drag_slider = game.drag_grip
+                            || game.drag_speed
+                            || game.slider_pointer(lx, ly, false, ui.w, ui.h);
                     }
                 }
                 Event::MouseButtonUp {
                     mouse_btn: MouseButton::Left,
                     ..
                 } => {
-                    if game.drag_grip {
+                    if game.drag_grip || game.drag_speed {
                         game.save_garage();
                     }
                     game.drag_slider = false;
                     game.drag_grip = false;
+                    game.drag_speed = false;
                     game.rig.drag = None;
                 }
                 Event::MouseMotion { x, y, .. } if game.drag_slider && game.menu == Menu::Pause => {
@@ -982,6 +1032,8 @@ fn main() -> Result<(), String> {
                         game.pointer_logical(x, y, window.size(), window.drawable_size());
                     if game.drag_grip {
                         game.grip_pointer(lx, ly, true, ui.w, ui.h);
+                    } else if game.drag_speed {
+                        game.speed_pointer(lx, ly, true, ui.w, ui.h);
                     } else {
                         game.slider_pointer(lx, ly, true, ui.w, ui.h);
                     }
@@ -1134,7 +1186,7 @@ fn main() -> Result<(), String> {
                 }
             }
             if total == 165 && !nav_demo {
-                game.key(K::G);
+                game.key(K::F2);
                 let saved = game.rig.tune.clone();
                 game.wheel_click(653., 193.);
                 assert_eq!(game.rig.tune.values[0], 180.);
@@ -1336,6 +1388,7 @@ fn main() -> Result<(), String> {
                 game.rt,
                 game.wet,
                 game.accel_time,
+                game.top_speed_kmh,
                 game.engine,
                 game.sim.grip_scale,
                 game.sim.vehicle,

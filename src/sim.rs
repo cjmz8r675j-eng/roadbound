@@ -593,6 +593,8 @@ pub struct Sim {
     pub wet: bool,
     pub grip_scale: f32,
     pub vehicle: Vehicle,
+    /// Player-adjustable forward limiter, in metres per second.
+    pub top_speed: f32,
 }
 pub const TOP_SPEED: f32 = 1000. / 3.6;
 impl Sim {
@@ -628,6 +630,7 @@ impl Sim {
             wet: true,
             grip_scale: 1.,
             vehicle: Vehicle::Coupe,
+            top_speed: TOP_SPEED,
         }
     }
     pub fn reset(&mut self, w: &World, p: Vec2) {
@@ -946,7 +949,7 @@ impl Sim {
         let blend = ((v - 100. / 3.6) / 20.).clamp(0., 1.);
         let hi = a0.max(1.6);
         let a_target = (a0 + (hi - a0) * blend * blend * (3. - 2. * blend))
-            * (1. - 0.30 * (v / TOP_SPEED).powi(2));
+            * (1. - 0.30 * (v / self.top_speed.max(1.)).powi(2));
         let requested_engine = if c.neutral {
             0.
         } else if c.rev {
@@ -1010,7 +1013,9 @@ impl Sim {
         c.speed += (torque - slope) * DT;
         c.speed = c.speed.signum()
             * (c.speed.abs() - (rolling + brake + damage_drag + shift_drag) * DT).max(0.);
-        c.speed = c.speed.clamp(-11., TOP_SPEED);
+        c.speed = c
+            .speed
+            .clamp(-11., self.top_speed.clamp(60. / 3.6, TOP_SPEED));
         // Steering response uses the lateral grip left after longitudinal use.
         let demand = c.speed * curvature;
         let limit = (lateral / v.max(1.)).min(1.91 * self.grip_scale.max(1.).sqrt());
@@ -1245,6 +1250,24 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjustable_top_speed_is_a_hard_forward_limiter() {
+        let w = World::new("Limiter", false);
+        let mut w = w;
+        w.road("Road", &[vec2(-200., 0.), vec2(200., 0.)], 8., true);
+        let mut sim = Sim::new(&w);
+        sim.top_speed = 60. / 3.6;
+        sim.car.speed = 80. / 3.6;
+        sim.step(
+            &w,
+            Input {
+                gas: 1.,
+                ..Input::default()
+            },
+            false,
+        );
+        assert!(sim.car.speed <= sim.top_speed + 0.001);
+    }
     #[test]
     fn freeway_is_empty_of_npc_cars_and_pedestrians() {
         let mut w = World::new("Freeway", true);

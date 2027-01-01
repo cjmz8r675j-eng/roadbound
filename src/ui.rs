@@ -27,9 +27,13 @@ pub fn grip_slider_geom(w: f32, h: f32) -> (f32, f32, f32, f32) {
     let (x, y, width, height) = accel_slider_geom(w, h);
     (x, y + 50., width, height)
 }
+pub fn speed_slider_geom(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let (x, y, width, height) = accel_slider_geom(w, h);
+    (x, y + 100., width, height)
+}
 pub fn vehicle_at(w: f32, h: f32, x: f32, y: f32) -> Option<isize> {
     let left = w * 0.5 - 272. + 190.;
-    let top = (h - PAUSE_HEIGHT) * 0.5 + 550.;
+    let top = (h - PAUSE_HEIGHT) * 0.5 + 570.;
     if !(top..top + 33.).contains(&y) {
         return None;
     }
@@ -42,7 +46,7 @@ pub fn vehicle_at(w: f32, h: f32, x: f32, y: f32) -> Option<isize> {
     }
 }
 fn engine_origin(w: f32, h: f32) -> (f32, f32) {
-    (w * 0.5 - 132., (h - PAUSE_HEIGHT) * 0.5 + 620.)
+    (w * 0.5 - 132., (h - PAUSE_HEIGHT) * 0.5 + 630.)
 }
 fn hud_scale(w: f32, h: f32) -> f32 {
     (w / 1250.).min(1.16) + (h / 780.).min(1.) * 0.12
@@ -65,6 +69,11 @@ pub fn travel_at(w: f32, h: f32, x: f32, y: f32) -> Option<bool> {
         None
     }
 }
+pub fn stop_navigation_at(w: f32, h: f32, x: f32, y: f32) -> bool {
+    let left = w * 0.5 - 308. + 36.;
+    let top = h * 0.5 - 476. * 0.5 + 138. + 148.;
+    (left..left + 545.).contains(&x) && (top..top + 46.).contains(&y)
+}
 #[cfg(test)]
 mod navigation_menu_tests {
     use super::travel_at;
@@ -84,6 +93,13 @@ mod navigation_menu_tests {
         assert_eq!(travel_at(w, h, w * 0.5 - 308. + 55., y), Some(true));
         assert_eq!(travel_at(w, h, w * 0.5 - 308. + 340., y), Some(false));
         assert_eq!(travel_at(w, h, w * 0.5 - 308. + 311., y), None);
+    }
+    #[test]
+    fn gps_stop_button_has_a_bounded_hit_target() {
+        let (w, h) = (1250., 760.);
+        let y = h * 0.5 - 238. + 138. + 148. + 20.;
+        assert!(super::stop_navigation_at(w, h, w * 0.5, y));
+        assert!(!super::stop_navigation_at(w, h, w * 0.5, y + 30.));
     }
 }
 pub fn engine_at(w: f32, h: f32, x: f32, y: f32) -> Option<Engine> {
@@ -714,15 +730,16 @@ impl Ui {
         rt: bool,
         wet: bool,
         accel_time: f32,
+        top_speed_kmh: f32,
         engine: Engine,
         grip: f32,
         vehicle: Vehicle,
     ) {
         let (x, y) = self.menu_frame(
-            "Drive options",
+            "Settings",
             "ROADBOUND    /    PAUSED",
             PAUSE_HEIGHT,
-            "ESC  Return   /   F4  Quest VR   /   LEFT-RIGHT  Launch time",
+            "G / ESC  Close   /   F2  G29 controls   /   F4  Quest VR",
         );
         let graphics = format!(
             "Ray tracing {}     /     {} pavement",
@@ -733,8 +750,8 @@ impl Ui {
             ("WASD", "Hold S to reverse / Space Handbrake / B Gear"),
             ("C   /   V", "Camera / Paint / O Autopilot"),
             (
-                "G   /   Z",
-                "Wheel settings     /     Set current wheel center",
+                "F2   /   Z",
+                "G29 controls     /     Set current wheel center",
             ),
             (
                 "M   /   F3",
@@ -808,8 +825,23 @@ impl Ui {
             17.,
             WHITE,
         );
+        let (gx, gy, gw, gh) = speed_slider_geom(self.w, self.h);
+        let t = ((top_speed_kmh.clamp(60., 1000.) / 60.).ln() / (1000f32 / 60.).ln()).clamp(0., 1.);
+        self.text(x, gy + 1., "Top speed", 17., MINT);
+        let cy = gy + gh * 0.5;
+        self.rect(gx, cy - 3.5, gw, 7., WHITE, 0.19);
+        self.rect(gx, cy - 3.5, gw * t, 7., GOLD, 1.);
+        self.panel(gx + gw * t - 8., cy - 11., 16., 22., 5., WHITE, 1.);
+        let speed_label = format!("{top_speed_kmh:.0} km/h");
+        self.text(
+            x + 544. - self.width(&speed_label, 17.),
+            gy + 1.,
+            &speed_label,
+            17.,
+            WHITE,
+        );
         let left = gx;
-        let top = (self.h - PAUSE_HEIGHT) * 0.5 + 550.;
+        let top = (self.h - PAUSE_HEIGHT) * 0.5 + 570.;
         self.text(x, top + 7., "Body  /  X", 17., MINT);
         self.panel(left, top, 300., 33., 7., WHITE, 0.10);
         self.center(left + 18., top + 7., "<", 20., MINT);
@@ -914,6 +946,9 @@ impl Ui {
                 self.text(bx + 13., y + 158., title, 17., WHITE);
                 self.text(bx + 13., y + 181., subtitle, 12., MUTED);
             }
+        } else {
+            self.panel(x, y + 148., 545., 46., 9., RED, 0.94);
+            self.center(x + 272.5, y + 158., "STOP NAVIGATION", 18., WHITE);
         }
         self.text(x, y + 205., error, 16., GOLD);
         let notes = if gps {

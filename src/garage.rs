@@ -115,6 +115,7 @@ pub struct Garage {
     pub vehicle: Vehicle,
     pub grip: f32,
     pub color: usize,
+    pub top_speed_kmh: f32,
 }
 impl Default for Garage {
     fn default() -> Self {
@@ -122,6 +123,7 @@ impl Default for Garage {
             vehicle: Vehicle::Coupe,
             grip: 1.,
             color: 0,
+            top_speed_kmh: 1000.,
         }
     }
 }
@@ -161,6 +163,10 @@ impl Garage {
                 .filter(|v| v.is_finite())
                 .map_or(1., |v| v.clamp(0., MAX_GRIP as f64) as f32),
             color: doc["color"].as_u64().unwrap_or(0).min(5) as usize,
+            top_speed_kmh: doc["top_speed_kmh"]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .map_or(1000., |v| v.clamp(60., 1000.) as f32),
         }
     }
     pub fn save(self) -> Option<()> {
@@ -173,7 +179,8 @@ impl Garage {
                 _ => self.vehicle.label().to_owned(),
             },
             "grip": self.grip.clamp(0., MAX_GRIP),
-            "color": self.color
+            "color": self.color,
+            "top_speed_kmh": self.top_speed_kmh.clamp(60., 1000.)
         });
         fs::write(&tmp, json.to_string()).ok()?;
         fs::rename(tmp, path).ok()
@@ -191,5 +198,6 @@ mod tests {
             assert!((grip_at(grip_position(value)) - value).abs() < value.max(1.) * 0.0001);
         }
         assert!(Vehicle::ALL.iter().all(|v| v.next(1).next(-1) == *v));
+        assert_eq!(Garage::default().top_speed_kmh, 1000.);
     }
 }
