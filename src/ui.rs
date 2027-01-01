@@ -74,6 +74,32 @@ pub fn stop_navigation_at(w: f32, h: f32, x: f32, y: f32) -> bool {
     let top = h * 0.5 - 476. * 0.5 + 138. + 148.;
     (left..left + 545.).contains(&x) && (top..top + 46.).contains(&y)
 }
+fn settings_tab_geom(w: f32, h: f32, wheel: bool) -> (f32, f32) {
+    let y = if wheel {
+        (h - crate::rig::SIZE.1) * 0.5 + 77.
+    } else {
+        (h - PAUSE_HEIGHT) * 0.5 + 82.
+    };
+    (w * 0.5 + 120., y)
+}
+pub fn settings_tab_at(w: f32, h: f32, x: f32, y: f32, wheel: bool) -> Option<bool> {
+    let (left, top) = settings_tab_geom(w, h, wheel);
+    if !(top..top + 27.).contains(&y) {
+        return None;
+    }
+    if (left..left + 78.).contains(&x) {
+        Some(false)
+    } else if (left + 84. ..left + 162.).contains(&x) {
+        Some(true)
+    } else {
+        None
+    }
+}
+pub fn settings_vr_at(w: f32, h: f32, x: f32, y: f32) -> bool {
+    let left = w * 0.5 - 308.;
+    let top = (h - PAUSE_HEIGHT) * 0.5 + 138. + 9. * 28.5;
+    (left + 36. ..left + 580.).contains(&x) && (top - 3. ..top + 25.).contains(&y)
+}
 #[cfg(test)]
 mod navigation_menu_tests {
     use super::travel_at;
@@ -100,6 +126,20 @@ mod navigation_menu_tests {
         let y = h * 0.5 - 238. + 138. + 148. + 20.;
         assert!(super::stop_navigation_at(w, h, w * 0.5, y));
         assert!(!super::stop_navigation_at(w, h, w * 0.5, y + 30.));
+    }
+    #[test]
+    fn general_and_wheel_tabs_have_distinct_click_targets() {
+        let (w, h) = (1250., 760.);
+        let (x, y) = super::settings_tab_geom(w, h, false);
+        assert_eq!(
+            super::settings_tab_at(w, h, x + 20., y + 10., false),
+            Some(false)
+        );
+        assert_eq!(
+            super::settings_tab_at(w, h, x + 100., y + 10., false),
+            Some(true)
+        );
+        assert_eq!(super::settings_tab_at(w, h, x + 200., y + 10., false), None);
     }
 }
 pub fn engine_at(w: f32, h: f32, x: f32, y: f32) -> Option<Engine> {
@@ -734,12 +774,13 @@ impl Ui {
         engine: Engine,
         grip: f32,
         vehicle: Vehicle,
+        vr_on: bool,
     ) {
         let (x, y) = self.menu_frame(
             "Settings",
             "ROADBOUND    /    PAUSED",
             PAUSE_HEIGHT,
-            "G / ESC  Close   /   F2  G29 controls   /   F4  Quest VR",
+            "G / ESC  Close   /   J  Wheel section",
         );
         let graphics = format!(
             "Ray tracing {}     /     {} pavement",
@@ -750,13 +791,10 @@ impl Ui {
             ("WASD", "Hold S to reverse / Space Handbrake / B Gear"),
             ("C   /   V", "Camera / Paint / O Autopilot"),
             (
-                "F2   /   Z",
-                "G29 controls     /     Set current wheel center",
+                "J   /   Z",
+                "Open wheel section     /     Set current wheel center",
             ),
-            (
-                "M   /   F3",
-                "Travel     /     GPS route on real-world maps",
-            ),
+            ("M   /   U", "Travel     /     GPS route on real-world maps"),
             ("N   /   R", "Day / golden / night    /    Repair"),
             (
                 "T",
@@ -784,6 +822,14 @@ impl Ui {
             ),
             ("L   /   P", graphics.as_str()),
             ("H   /   Q", "Hide instruments     /     Quit"),
+            (
+                "VR",
+                if vr_on {
+                    "Quest USB bridge on (click to stop)"
+                } else {
+                    "Quest USB bridge off (click to start)"
+                },
+            ),
         ]
         .iter()
         .enumerate()
@@ -827,7 +873,7 @@ impl Ui {
         );
         let (gx, gy, gw, gh) = speed_slider_geom(self.w, self.h);
         let t = ((top_speed_kmh.clamp(60., 1000.) / 60.).ln() / (1000f32 / 60.).ln()).clamp(0., 1.);
-        self.text(x, gy + 1., "Top speed", 17., MINT);
+        self.text(x, gy + 1., "Top speed / equal gear steps", 17., MINT);
         let cy = gy + gh * 0.5;
         self.rect(gx, cy - 3.5, gw, 7., WHITE, 0.19);
         self.rect(gx, cy - 3.5, gw * t, 7., GOLD, 1.);
@@ -877,6 +923,31 @@ impl Ui {
             );
         }
         self.text(left, top + 39., engine.description(), 15., MUTED);
+    }
+    pub fn settings_tabs(&mut self, wheel: bool) {
+        let (x, y) = settings_tab_geom(self.w, self.h, wheel);
+        for (i, (label, active)) in [("DRIVE", !wheel), ("WHEEL", wheel)]
+            .into_iter()
+            .enumerate()
+        {
+            let bx = x + i as f32 * 84.;
+            self.panel(
+                bx,
+                y,
+                78.,
+                27.,
+                7.,
+                if active { MINT } else { WHITE },
+                if active { 0.24 } else { 0.10 },
+            );
+            self.center(
+                bx + 39.,
+                y + 6.,
+                label,
+                13.,
+                if active { MINT } else { WHITE },
+            );
+        }
     }
     pub fn travel(&mut self, query: &str, busy: bool, error: &str, gps: bool, on_map: bool) {
         let (x, y) = if gps {

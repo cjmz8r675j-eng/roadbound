@@ -28,7 +28,7 @@ bridge_ready() {
 
 if ! bridge_ready; then
     if pgrep -f 'Roadbound Ultra\.app/Contents/MacOS/Roadbound Ultra' >/dev/null; then
-        printf '%s\n' 'In the open Roadbound window, press F4 to enable Quest VR, then run this script again.' >&2
+        printf '%s\n' 'In Roadbound press G and click the Quest USB bridge row, then run this script again.' >&2
         exit 1
     fi
     app="$ROOT/outputs/Roadbound Ultra.app"
@@ -47,7 +47,7 @@ if ! bridge_ready; then
         sleep 0.5
     done
     if ! bridge_ready; then
-        printf '%s\n' 'Roadbound did not start its VR bridge. In Roadbound, press F4 and try again.' >&2
+        printf '%s\n' 'Roadbound did not start its VR bridge. Press G and click the Quest USB bridge row, then try again.' >&2
         exit 1
     fi
 fi

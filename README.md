@@ -7,7 +7,7 @@ Open **Roadbound Ultra.app**. Your first drive starts by the lake on Azure Pass,
 1. Connect the wheel and its pedals. Wait for the wheel to finish its own startup, then release the pedals. Look for **G29 / USB** in the upper left.
 2. Hold the wheel straight and press **Z** to center it for this drive. When the reported steering angle starts far from the default midpoint, the game takes an initial center reading on connection.
 3. Try the accelerator and brake separately. The lower-right bars show what the car receives. **C** switches between chase, cockpit, hood, and rear-quarter cameras.
-4. Open the unified settings with **G**, then open detailed wheel controls with **F2**. For custom calibration, press **C** there. Press **Return** once in each position requested on screen. Center the wheel and release every pedal, then hold a right turn, gas only, brake only, and finally clutch only. Release each control before the next. Press **S** at the clutch step to keep the default clutch range. Backspace on this screen restores defaults.
+4. Open the unified settings with **G**, then select its **WHEEL** section (or press **J**). For custom calibration, press **C** there. Press **Return** once in each position requested on screen. Center the wheel and release every pedal, then hold a right turn, gas only, brake only, and finally clutch only. Release each control before the next. Press **S** at the clutch step to keep the default clutch range. Backspace on this screen restores defaults.
 5. **Esc** pauses or resumes. Release the gas when resuming. If you leave the road, **R** resets to the nearest street.
 
 The game reads the native Logitech G29 USB joystick interface (046d:c24f) in shared mode. The screen shows KEYBOARD while waiting for it. Wheel input reconnects automatically.
@@ -26,7 +26,7 @@ In either manual mode, shifting into gear while moving without using the clutch 
 
 ## Wheel settings
 
-Press **G** for the unified settings menu (performance, vehicle, engine, graphics, weather, traffic and driving feature controls). Its logarithmic **Top speed** slider ranges from **60 to 1,000 km/h** and saves with grip/body/paint in `garage.json`. Press **F2** from driving or the settings screen for the detailed wheel panel. Click the tabs, drag the sliders or use Tab and the arrow keys. **Save & drive** and **Esc** save tuning, button assignments and transmission mode to `~/Library/Application Support/Roadbound Ultra/controls.json`. To open this panel from Terminal, run `open "dist/Roadbound Ultra.app" --args --wheel`.
+Press **G** for the unified settings menu (performance, vehicle, engine, graphics, weather, traffic and driving feature controls). Its logarithmic **Top speed** slider ranges from **60 to 1,000 km/h**; the selected speed is divided evenly across the available gears. Speed saves with grip/body/paint in `garage.json`. Select the **WHEEL** section or press **J** to access G29 setup in the same menu. Click the tabs, drag sliders or use Tab and the arrow keys. **Save & drive** and **Esc** save tuning, button assignments and transmission mode to `~/Library/Application Support/Roadbound Ultra/controls.json`. Quest VR is started/stopped with the clickable bridge row in the main settings section.
 
 - **Steering & pedals** adjusts the input range from 180 to 900 degrees, steering curve, center and pedal dead zones, brake sensitivity and steering inversion. The range is a software mapping. It does not move the physical stops. The animated wheel shows calibrated travel assuming 900 degrees. The percentage shows the resulting steering command.
 - **Force feedback** offers a speed-sensitive centering spring using the G29's native IOKit force-feedback interface. SDL 3.4's HIDAPI Logitech driver takes the wheel off that path but cannot play haptic effects, so Roadbound disables it before SDL starts. Center the G29, release the accelerator, select **Steering spring**, then **Save & drive**. The switch and strength are saved across launches. **FFB ACTIVE** on the HUD means the driver accepted the effect. The spring starts at about 3 km/h, eases when the car slides, and stops when you pause or switch apps. Press **I** to toggle it and save that choice. If the connection drops, center the wheel and lift off the accelerator to reconnect. If another app has the motor, close it so Roadbound can retry.
@@ -42,19 +42,18 @@ Press **G** for the unified settings menu (performance, vehicle, engine, graphic
 | B | Toggle drive and reverse when stopped in Automatic or Paddles mode |
 | C / V | Cycle eight driving cameras or paint color |
 | X | Cycle player car body (coupe, sedan, hatchback, wagon, SUV, minivan, pickup, roadster) |
-| Z / F2 | Center wheel or open detailed wheel settings |
+| Z / J | Center wheel or open the wheel section in settings |
 | G | Open / close the unified settings menu |
 | I | Toggle motor feedback |
 | M | Travel to a real-world location |
 | O | Toggle autopilot: drive the active navigation route to its destination, or keep to the lane when no route is set |
-| F3 | Set or clear a GPS destination on a real-world map |
+| U | Open GPS routing on a real-world map |
 | R | Recover to the nearest road and repair the car |
 | T | Start or restart the 12-gate time trial on Azure Pass |
 | Y | Toggle NPC traffic (Azure Pass and cities) |
 | W + S (or both pedals) | Burnout while slow: spin the rear tires, smoke and rubber, creep forward |
 | N / K | Cycle daylight → golden hour → night, or mute engine sound |
 | E | Cycle engine sounds |
-| F4 | Start or stop the Quest USB VR bridge |
 | F | Toggle full screen |
 | L / P | Toggle ray-traced reflections / wet pavement |
 | Esc / Q | Pause or resume / quit from the driving or pause screen |
@@ -95,7 +94,7 @@ Export `model.obj` from your 3D editor as an OBJ mesh with the wheels and body i
 Quest Link's PC VR runtime is Windows-only. Roadbound instead sends a stereoscopic cockpit through a local USB tunnel to **Meta Quest Browser**. Head position and rotation control the cockpit view. Your Mac still runs the game and receives the G29 or keyboard controls; audio plays through the Mac.
 
 1. On the Quest, enable Developer Mode, plug it into the Mac with a **USB data cable**, then accept **Allow USB debugging** in the headset. Install [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) on the Mac (`brew install --cask android-platform-tools`).
-2. Press **F4** in Roadbound. It looks for the authorized USB Quest, sets up the tunnel, and tries to open Quest Browser. If the page doesn't open, navigate to `http://127.0.0.1:8765/` in **Meta Quest Browser**. From the project directory, `bash scripts/quest_usb.sh` can also set up the connection; the manual tunnel command is `adb -d reverse tcp:8765 tcp:8765`.
+2. In Roadbound, press **G** and click the Quest USB bridge row. It looks for the authorized USB Quest, sets up the tunnel, and tries to open Quest Browser. If the page doesn't open, navigate to `http://127.0.0.1:8765/` in **Meta Quest Browser**. From the project directory, `bash scripts/quest_usb.sh` can also set up the connection; the manual tunnel command is `adb -d reverse tcp:8765 tcp:8765`.
 3. Face forward and select **Enter VR** inside the headset. Keep the Roadbound window focused on the Mac. The **A** button on the right Quest controller recenters the view. Change game menus on the Mac. Press the Meta button to leave VR.
 
 The bridge listens only on the Mac's loopback address. Headset frames use two 768 × 768 raster views; the browser reprojects the most recent frame as you turn your head. Scene updates still depend on the Mac's rendering and USB transfer speed, especially in dense cities. This is a streamed cockpit rather than native Quest Link.
@@ -169,7 +168,7 @@ Click **ENGAGE AUTOPILOT** in the upper-left driving HUD to start it; the same
 button changes to **DISENGAGE AUTOPILOT** while active. **O** is the keyboard
 shortcut. The button uses the same route-following/free-driving controller.
 
-Press **M**, type a place such as San Francisco or Monaco (or decimal latitude, longitude), then click **Navigate** or **Drive there**. Typing never triggers the actions, so addresses beginning with digits (for example `1 Main St` or `2 World Trade Center`) or containing `N` type normally. **Return** submits the field and navigates once the destination is complete. **Drive there** loads a drivable area around the destination for free driving. **Navigate** requests a driving route from your **current position on a real-world map**; if you are on the offline Azure Pass, first select Drive there to load a starting location. The HUD shows the next turn, road name, distance along the route, approximate time remaining, and an off-route warning. The cockpit touchscreen shows a local route overlay alongside simulated camera views. Guidance updates as you move and requests a new route if you stray from it. These directions use **OSRM/OpenStreetMap**, not Google Maps; online access is required, and they are not intended for real-world driving. **O** toggles autopilot: with an active route it steers, accelerates and brakes along the route to the destination and stops there; with no route it simply drives, keeping to the right-hand lane along the road it is on and slowing for bends, junctions and dead ends. It feeds the same driver inputs as a person, so traffic, physics, damage and wheel feedback still apply. A badge appears on the HUD while it is engaged, and steering, braking or the handbrake takes over. The GPS screen has a **STOP NAVIGATION** button; **F3**, then **Tab**, also clears the route.
+Press **M**, type a place such as San Francisco or Monaco (or decimal latitude, longitude), then click **Navigate** or **Drive there**. While the address field is active, printable keys—including **H**—are treated as text and do not trigger driving shortcuts. Typing never triggers the actions, so addresses beginning with digits (for example `1 Main St` or `2 World Trade Center`) or containing `N` type normally. **Return** submits the field and navigates once the destination is complete. **Drive there** loads a drivable area around the destination for free driving. **Navigate** requests a driving route from your **current position on a real-world map**; if you are on the offline Azure Pass, first select Drive there to load a starting location. The HUD shows the next turn, road name, distance along the route, approximate time remaining, and an off-route warning. The cockpit touchscreen shows a local route overlay alongside simulated camera views. Guidance updates as you move and requests a new route if you stray from it. These directions use **OSRM/OpenStreetMap**, not Google Maps; online access is required, and they are not intended for real-world driving. **O** toggles autopilot: with an active route it steers, accelerates and brakes along the route to the destination and stops there; with no route it simply drives, keeping to the right-hand lane along the road it is on and slowing for bends, junctions and dead ends. It feeds the same driver inputs as a person, so traffic, physics, damage and wheel feedback still apply. A badge appears on the HUD while it is engaged, and steering, braking or the handbrake takes over. The GPS screen has a **STOP NAVIGATION** button; **U**, then **Tab**, also clears the route.
 
 Building footprints use mapped building-type tags where the tile provides them:
 detached houses receive pitched roofs, entries, framed windows and porches,

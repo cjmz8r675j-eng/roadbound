@@ -70,7 +70,6 @@ fn text_action(menu: Menu, k: K, has_query: bool, busy: bool) -> TextAction {
 enum Menu {
     Drive,
     Pause,
-    Wheel,
     Travel,
     Gps,
 }
@@ -97,6 +96,7 @@ struct Game {
     drag_grip: bool,
     drag_speed: bool,
     top_speed_kmh: f32,
+    wheel_tab: bool,
     persist: bool,
     notice: String,
     until: Instant,
@@ -148,6 +148,7 @@ impl Game {
             drag_grip: false,
             drag_speed: false,
             top_speed_kmh: garage.top_speed_kmh,
+            wheel_tab: false,
             persist: true,
             notice: "G  Settings     C  Camera     O  Autopilot     M  Travel".into(),
             until: now + Duration::from_secs(7),
@@ -260,7 +261,7 @@ impl Game {
         self.drag_grip = false;
         self.drag_speed = false;
         self.rig.drag = None;
-        if self.menu == Menu::Wheel && m != Menu::Wheel {
+        if self.wheel_tab && m != Menu::Pause {
             if !self.persist || self.rig.tune.save().is_none() {
                 self.toast("Settings active for this drive only");
             } else {
@@ -269,9 +270,10 @@ impl Game {
         }
         self.menu = m;
         self.acc = 0.;
-        if m == Menu::Wheel {
+        if m == Menu::Pause {
             self.rig.tab(0);
             self.setup = Setup::default();
+            self.wheel_tab = false;
         }
         if matches!(m, Menu::Travel | Menu::Gps) {
             self.search.clear();
@@ -305,7 +307,7 @@ impl Game {
         }
         let rows = rig::ROWS[self.rig.tab];
         match k {
-            K::Escape | K::G | K::F2 | K::S => self.set(Menu::Drive),
+            K::Escape | K::G | K::S => self.set(Menu::Drive),
             K::Tab => self.rig.tab((self.rig.tab + 1) % rig::TABS.len()),
             K::Up => self.rig.row = (self.rig.row + rows - 1) % rows,
             K::Down => self.rig.row = (self.rig.row + 1) % rows,
@@ -410,10 +412,6 @@ impl Game {
             });
             return true;
         }
-        if self.menu == Menu::Wheel {
-            self.wheel_key(k);
-            return true;
-        }
         if k == K::Escape {
             if matches!(self.menu, Menu::Gps | Menu::Travel) {
                 self.route_job = None;
@@ -425,12 +423,28 @@ impl Game {
             });
             return true;
         }
+        if matches!(self.menu, Menu::Travel | Menu::Gps) && matches!(k, K::G | K::J | K::U) {
+            return true;
+        }
         if k == K::G {
             self.set(if self.menu == Menu::Pause {
                 Menu::Drive
             } else {
                 Menu::Pause
             });
+            return true;
+        }
+        if k == K::J {
+            if self.menu == Menu::Pause {
+                self.wheel_tab = !self.wheel_tab;
+            } else if self.menu == Menu::Drive {
+                self.set(Menu::Pause);
+                self.wheel_tab = true;
+            }
+            return true;
+        }
+        if self.menu == Menu::Pause && self.wheel_tab {
+            self.wheel_key(k);
             return true;
         }
         if matches!(self.menu, Menu::Gps | Menu::Travel) {
@@ -460,12 +474,13 @@ impl Game {
         }
         match k {
             K::Q => return false,
-            K::F1 => self.set(if self.menu == Menu::Drive {
-                Menu::Pause
-            } else {
-                Menu::Drive
-            }),
-            K::F2 => self.set(Menu::Wheel),
+            K::U => {
+                if self.w.city {
+                    self.set(Menu::Gps);
+                } else {
+                    self.toast("GPS is available on real-world maps");
+                }
+            }
             K::Z => {
                 if self.wheel.zero() {
                     self.toast("G29 centered");
@@ -474,13 +489,6 @@ impl Game {
                 }
             }
             K::M => self.set(Menu::Travel),
-            K::F3 => {
-                if self.w.city {
-                    self.set(Menu::Gps);
-                } else {
-                    self.toast("GPS is available on real-world maps");
-                }
-            }
             K::C => {
                 self.mode = (self.mode + 1) % car::CAMERAS.len();
                 self.set(Menu::Drive);
@@ -889,7 +897,8 @@ fn main() -> Result<(), String> {
         game.auto.on = true;
     }
     if !smoke && args.iter().any(|s| s == "--wheel") {
-        game.set(Menu::Wheel);
+        game.set(Menu::Pause);
+        game.wheel_tab = true;
     }
     let mut motor = if smoke { None } else { engine::open(&sdl) };
     let mut events = sdl.event_pump()?;
@@ -950,14 +959,36 @@ fn main() -> Result<(), String> {
                     x,
                     y,
                     ..
-                } if game.menu == Menu::Wheel => {
-                    let (x, y) = game.pointer_logical(x, y, window.size(), window.drawable_size());
-                    game.wheel_click(
-                        x - (ui.w - rig::SIZE.0) * 0.5,
-                        y - (ui.h - rig::SIZE.1) * 0.5,
-                    );
+                } if game.menu == Menu::Pause => {
+                    let (lx, ly) =
+                        game.pointer_logical(x, y, window.size(), window.drawable_size());
+                    if let Some(wheel_tab) = ui::settings_tab_at(ui.w, ui.h, lx, ly, game.wheel_tab)
+                    {
+                        game.wheel_tab = wheel_tab;
+                    } else if game.wheel_tab {
+                        game.wheel_click(
+                            lx - (ui.w - rig::SIZE.0) * 0.5,
+                            ly - (ui.h - rig::SIZE.1) * 0.5,
+                        );
+                    } else if ui::settings_vr_at(ui.w, ui.h, lx, ly) && !smoke {
+                        if vr.take().is_some() {
+                            game.toast("Quest VR disconnected");
+                        } else {
+                            vr = start_vr(&mut game);
+                        }
+                    } else if let Some(engine) = ui::engine_at(ui.w, ui.h, lx, ly) {
+                        game.select_engine(engine);
+                    } else if let Some(step) = ui::vehicle_at(ui.w, ui.h, lx, ly) {
+                        game.select_vehicle(game.sim.vehicle.next(step));
+                    } else {
+                        game.drag_grip = game.grip_pointer(lx, ly, false, ui.w, ui.h);
+                        game.drag_speed = game.speed_pointer(lx, ly, false, ui.w, ui.h);
+                        game.drag_slider = game.drag_grip
+                            || game.drag_speed
+                            || game.slider_pointer(lx, ly, false, ui.w, ui.h);
+                    }
                 }
-                Event::MouseMotion { x, y, .. } if game.menu == Menu::Wheel => {
+                Event::MouseMotion { x, y, .. } if game.menu == Menu::Pause && game.wheel_tab => {
                     if let Some(i) = game.rig.drag {
                         let (x, _) =
                             game.pointer_logical(x, y, window.size(), window.drawable_size());
@@ -995,26 +1026,6 @@ fn main() -> Result<(), String> {
                         game.toast("Navigation stopped");
                     }
                 }
-                Event::MouseButtonDown {
-                    mouse_btn: MouseButton::Left,
-                    x,
-                    y,
-                    ..
-                } if game.menu == Menu::Pause => {
-                    let (lx, ly) =
-                        game.pointer_logical(x, y, window.size(), window.drawable_size());
-                    if let Some(engine) = ui::engine_at(ui.w, ui.h, lx, ly) {
-                        game.select_engine(engine);
-                    } else if let Some(step) = ui::vehicle_at(ui.w, ui.h, lx, ly) {
-                        game.select_vehicle(game.sim.vehicle.next(step));
-                    } else {
-                        game.drag_grip = game.grip_pointer(lx, ly, false, ui.w, ui.h);
-                        game.drag_speed = game.speed_pointer(lx, ly, false, ui.w, ui.h);
-                        game.drag_slider = game.drag_grip
-                            || game.drag_speed
-                            || game.slider_pointer(lx, ly, false, ui.w, ui.h);
-                    }
-                }
                 Event::MouseButtonUp {
                     mouse_btn: MouseButton::Left,
                     ..
@@ -1050,13 +1061,7 @@ fn main() -> Result<(), String> {
                     repeat: false,
                     ..
                 } => {
-                    if k == K::F4 && !smoke && matches!(game.menu, Menu::Drive | Menu::Pause) {
-                        if vr.take().is_some() {
-                            game.toast("Quest VR disconnected");
-                        } else {
-                            vr = start_vr(&mut game);
-                        }
-                    } else if k == K::F && matches!(game.menu, Menu::Drive | Menu::Pause) {
+                    if k == K::F && matches!(game.menu, Menu::Drive | Menu::Pause) {
                         let full = window.fullscreen_state() == FullscreenType::Off;
                         let _ = window.set_fullscreen(if full {
                             FullscreenType::Desktop
@@ -1091,7 +1096,7 @@ fn main() -> Result<(), String> {
         if !game.wheel.armed {
             input.gas = 0.;
         }
-        if game.menu == Menu::Wheel && focused && !smoke {
+        if game.menu == Menu::Pause && game.wheel_tab && focused && !smoke {
             if !game.rig.calibrating {
                 game.rig.bind(game.wheel.pressed);
             }
@@ -1186,7 +1191,7 @@ fn main() -> Result<(), String> {
                 }
             }
             if total == 165 && !nav_demo {
-                game.key(K::F2);
+                game.key(K::J);
                 let saved = game.rig.tune.clone();
                 game.wheel_click(653., 193.);
                 assert_eq!(game.rig.tune.values[0], 180.);
@@ -1356,7 +1361,7 @@ fn main() -> Result<(), String> {
             frame.vr_cabin(&mut mesh);
         }
         ui.begin(size);
-        if game.hud && game.menu != Menu::Wheel {
+        if game.hud && !(game.menu == Menu::Pause && game.wheel_tab) {
             ui.hud(
                 &game.w,
                 &game.sim,
@@ -1381,18 +1386,26 @@ fn main() -> Result<(), String> {
             );
         }
         match game.menu {
-            Menu::Pause => ui.pause(
-                game.traffic,
-                game.sound,
-                game.w.city,
-                game.rt,
-                game.wet,
-                game.accel_time,
-                game.top_speed_kmh,
-                game.engine,
-                game.sim.grip_scale,
-                game.sim.vehicle,
-            ),
+            Menu::Pause if game.wheel_tab => {
+                ui.settings(&game.setup, &game.wheel, &game.rig);
+                ui.settings_tabs(true);
+            }
+            Menu::Pause => {
+                ui.pause(
+                    game.traffic,
+                    game.sound,
+                    game.w.city,
+                    game.rt,
+                    game.wet,
+                    game.accel_time,
+                    game.top_speed_kmh,
+                    game.engine,
+                    game.sim.grip_scale,
+                    game.sim.vehicle,
+                    vr.is_some(),
+                );
+                ui.settings_tabs(false);
+            }
             Menu::Travel => ui.travel(
                 &game.search,
                 game.job.is_some() || game.route_job.is_some(),
@@ -1401,7 +1414,6 @@ fn main() -> Result<(), String> {
                 game.w.city,
             ),
             Menu::Gps => ui.travel(&game.search, game.route_job.is_some(), game.err, true, true),
-            Menu::Wheel => ui.settings(&game.setup, &game.wheel, &game.rig),
             Menu::Drive if now < game.until && !smoke && game.hud => ui.toast(&game.notice),
             _ => {}
         }
@@ -1555,6 +1567,10 @@ mod destination_typing_tests {
                 K::Period,
                 K::Comma,
                 K::Minus,
+                K::H,
+                K::G,
+                K::J,
+                K::U,
             ] {
                 assert_eq!(
                     text_action(menu, k, true, false),
